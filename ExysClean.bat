@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 set "MODO_COMPLETO="
 set "CODIGO_SAIDA=0"
 set "CP_ORIGINAL="
@@ -75,6 +75,15 @@ rem A limpeza acumula falhas para evitar agendar o reinicio no modo completo.
 set "FALHA_LIMPEZA=0"
 set "FALHA_CACHE=0"
 set "ETAPA_CACHE=1"
+set "TEMP_PATH="
+set "TEMP_PATH_SHORT="
+set "TEMP_LOCALAPPDATA_PATH="
+set "TEMP_LOCALAPPDATA_SHORT="
+set "TEMP_WINDOWS_PATH="
+set "TEMP_WINDOWS_SHORT="
+set "TEMP_VALIDADO="
+set "TEMP_VALIDADO_SHORT="
+set "CAMINHO_LIMPEZA="
 set "WUA_ANTES=0"
 set "BITS_ANTES=0"
 set "DOSVC_ANTES=0"
@@ -109,10 +118,11 @@ echo [3/4] Limpando o cache de download do Windows Update...
 call :parar_servico wuauserv WUA_ANTES
 call :parar_servico bits BITS_ANTES
 call :parar_servico dosvc DOSVC_ANTES
-if defined WINDIR call :limpar_diretorio "%WINDIR%\SoftwareDistribution\Download"
-call :iniciar_servico wuauserv WUA_ANTES
-call :iniciar_servico bits BITS_ANTES
-call :iniciar_servico dosvc DOSVC_ANTES
+if defined WINDIR set "CAMINHO_LIMPEZA=%WINDIR%\SoftwareDistribution\Download"
+if defined WINDIR call :limpar_diretorio
+call :iniciar_servico wuauserv %WUA_ANTES%
+call :iniciar_servico bits %BITS_ANTES%
+call :iniciar_servico dosvc %DOSVC_ANTES%
 set "ETAPA_CACHE="
 if "%FALHA_CACHE%"=="0" (
     echo [OK] Operação do cache do Windows Update concluída.
@@ -122,22 +132,8 @@ if "%FALHA_CACHE%"=="0" (
 
 echo.
 echo [4/4] Limpando arquivos temporários...
-if defined TEMP (
-    for %%I in ("%TEMP%") do set "TEMP_PATH=%%~fI"
-    for %%I in ("%TEMP%") do set "TEMP_NAME=%%~nxI"
-    if /i "%TEMP_NAME%"=="Temp" (
-        call :limpar_diretorio "%TEMP_PATH%"
-    ) else (
-        echo [AVISO] TEMP não aponta para uma pasta chamada Temp; o caminho foi ignorado por segurança.
-        set "FALHA_LIMPEZA=1"
-        if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
-    )
-) else (
-    echo [AVISO] A variável TEMP não está definida; a pasta foi ignorada.
-)
-set "WINDOWS_TEMP="
-if defined WINDIR for %%I in ("%WINDIR%\Temp") do set "WINDOWS_TEMP=%%~fI"
-if defined WINDIR if /i not "%TEMP_PATH%"=="%WINDOWS_TEMP%" call :limpar_diretorio "%WINDIR%\Temp"
+call :limpar_temp_usuario
+call :limpar_temp_windows
 if "%FALHA_LIMPEZA%"=="0" (
     echo [OK] Limpeza concluída sem falhas reportadas.
 ) else (
@@ -145,7 +141,7 @@ if "%FALHA_LIMPEZA%"=="0" (
 )
 goto :eof
 
-rem So reinicia servicos que estavam ativos e foram parados com sucesso.
+rem Recebe o estado 1 somente quando o servico estava ativo e parou com sucesso.
 :parar_servico
 set "%~2=0"
 sc query "%~1" | findstr /r /c:": *4 " >nul
@@ -161,6 +157,7 @@ if errorlevel 1 (
 set "%~2=1"
 goto :eof
 
+rem O segundo argumento e o valor capturado, nao o nome de uma variavel.
 :iniciar_servico
 if not "%~2"=="1" goto :eof
 net start "%~1" >nul 2>&1
@@ -172,26 +169,122 @@ if errorlevel 1 (
 )
 goto :eof
 
+rem Normaliza TEMP e so aceita os caminhos temporarios padrao conhecidos.
+:limpar_temp_usuario
+set "TEMP_PATH="
+set "TEMP_PATH_SHORT="
+set "TEMP_LOCALAPPDATA_PATH="
+set "TEMP_LOCALAPPDATA_SHORT="
+set "TEMP_WINDOWS_PATH="
+set "TEMP_WINDOWS_SHORT="
+set "TEMP_VALIDADO="
+set "TEMP_VALIDADO_SHORT="
+if not defined TEMP goto temp_nao_definida
+pushd "%TEMP%" >nul 2>&1
+if errorlevel 1 goto temp_inexistente
+set "TEMP_PATH=%CD%"
+for %%I in (.) do set "TEMP_PATH_SHORT=%%~sI"
+popd
+if defined LOCALAPPDATA goto temp_resolver_perfil
+goto temp_resolver_windows
+
+:temp_resolver_perfil
+pushd "%LOCALAPPDATA%\Temp" >nul 2>&1
+if errorlevel 1 goto temp_resolver_windows
+set "TEMP_LOCALAPPDATA_PATH=%CD%"
+for %%I in (.) do set "TEMP_LOCALAPPDATA_SHORT=%%~sI"
+popd
+
+:temp_resolver_windows
+if not defined WINDIR goto temp_comparar
+pushd "%WINDIR%\Temp" >nul 2>&1
+if errorlevel 1 goto temp_comparar
+set "TEMP_WINDOWS_PATH=%CD%"
+for %%I in (.) do set "TEMP_WINDOWS_SHORT=%%~sI"
+popd
+
+:temp_comparar
+if /i "%TEMP_PATH%"=="%TEMP_LOCALAPPDATA_PATH%" goto temp_verificar
+if defined TEMP_LOCALAPPDATA_SHORT if /i "%TEMP_PATH_SHORT%"=="%TEMP_LOCALAPPDATA_SHORT%" goto temp_verificar
+if /i "%TEMP_PATH%"=="%TEMP_WINDOWS_PATH%" goto temp_verificar
+if defined TEMP_WINDOWS_SHORT if /i "%TEMP_PATH_SHORT%"=="%TEMP_WINDOWS_SHORT%" goto temp_verificar
+goto temp_invalido
+
+:temp_verificar
+if not exist "%TEMP_PATH%\." goto temp_inexistente
+set "TEMP_VALIDADO=%TEMP_PATH%"
+set "TEMP_VALIDADO_SHORT=%TEMP_PATH_SHORT%"
+set "CAMINHO_LIMPEZA=%TEMP_VALIDADO%"
+call :limpar_diretorio
+goto :eof
+
+:temp_nao_definida
+echo [AVISO] A variavel TEMP nao esta definida; a pasta foi ignorada.
+set "FALHA_LIMPEZA=1"
+if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
+goto :eof
+
+:temp_invalido
+echo [AVISO] TEMP nao corresponde a uma pasta temporaria padrao; o caminho foi ignorado por seguranca.
+set "FALHA_LIMPEZA=1"
+if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
+goto :eof
+
+:temp_inexistente
+echo [AVISO] A pasta temporaria padrao nao foi encontrada; o caminho foi ignorado.
+set "FALHA_LIMPEZA=1"
+if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
+goto :eof
+
+:limpar_temp_windows
+set "TEMP_WINDOWS_PATH="
+set "TEMP_WINDOWS_SHORT="
+if not defined WINDIR goto :eof
+pushd "%WINDIR%\Temp" >nul 2>&1
+if errorlevel 1 goto :eof
+set "TEMP_WINDOWS_PATH=%CD%"
+for %%I in (.) do set "TEMP_WINDOWS_SHORT=%%~sI"
+popd
+if /i "%TEMP_VALIDADO%"=="%TEMP_WINDOWS_PATH%" goto :eof
+if defined TEMP_VALIDADO_SHORT if /i "%TEMP_VALIDADO_SHORT%"=="%TEMP_WINDOWS_SHORT%" goto :eof
+if not exist "%TEMP_WINDOWS_PATH%\." goto :eof
+set "CAMINHO_LIMPEZA=%TEMP_WINDOWS_PATH%"
+call :limpar_diretorio
+goto :eof
+
 rem Ignora caminhos vazios ou inexistentes antes de apagar seu conteudo.
 :limpar_diretorio
-if "%~1"=="" goto :eof
-if not exist "%~1\." goto :eof
-del /q /f /s "%~1\*.*" >nul 2>&1
+if not defined CAMINHO_LIMPEZA goto limpar_diretorio_fim
+if "%CAMINHO_LIMPEZA%"=="" goto limpar_diretorio_fim
+if not exist "%CAMINHO_LIMPEZA%\." goto limpar_diretorio_fim
+pushd "%CAMINHO_LIMPEZA%" >nul 2>&1
+if errorlevel 1 goto limpar_diretorio_acesso
+del /q /f /s "*.*" >nul 2>&1
 if errorlevel 1 (
-    echo [AVISO] Alguns arquivos não puderam ser removidos de "%~1".
+    echo [AVISO] Alguns arquivos nao puderam ser removidos de "%CAMINHO_LIMPEZA%".
     if "%ETAPA_CACHE%"=="1" set "FALHA_CACHE=1"
     set "FALHA_LIMPEZA=1"
     if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
 )
-for /d %%x in ("%~1\*") do if exist "%%~fx\." (
-    rd /s /q "%%~fx" >nul 2>&1
+for /d %%x in (*) do if exist "%%x\." (
+    rd /s /q "%%x" >nul 2>&1
     if errorlevel 1 (
-        echo [AVISO] Uma ou mais pastas não puderam ser removidas de "%~1".
+        echo [AVISO] Uma ou mais pastas nao puderam ser removidas de "%CAMINHO_LIMPEZA%".
         if "%ETAPA_CACHE%"=="1" set "FALHA_CACHE=1"
         set "FALHA_LIMPEZA=1"
         if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
     )
 )
+popd
+goto limpar_diretorio_fim
+
+:limpar_diretorio_acesso
+echo [AVISO] Não foi possível acessar "%CAMINHO_LIMPEZA%" para limpeza.
+if "%ETAPA_CACHE%"=="1" set "FALHA_CACHE=1"
+set "FALHA_LIMPEZA=1"
+if "%MODO_COMPLETO%"=="1" set "FALHA_MODO=1"
+:limpar_diretorio_fim
+set "CAMINHO_LIMPEZA="
 goto :eof
 
 rem O DISM/SFC usam a pagina original do terminal; 3010 indica sucesso com reinicio pendente.
@@ -391,10 +484,12 @@ goto rede_cancelada
 
 :redefinir_rede
 echo.
+set "FALHAS_REDE=0"
 echo [1/3] Liberando o endereço IP...
 ipconfig /release >nul 2>&1
 if errorlevel 1 (
     echo [ERRO] Não foi possível liberar o endereço IP.
+    set "FALHAS_REDE=1"
 ) else (
     echo [OK] Endereço IP liberado.
 )
@@ -402,6 +497,7 @@ echo [2/3] Redefinindo Winsock...
 netsh winsock reset
 if errorlevel 1 (
     echo [ERRO] A redefinição do Winsock falhou.
+    set "FALHAS_REDE=1"
 ) else (
     echo [OK] Redefinição do Winsock concluída.
 )
@@ -409,10 +505,16 @@ echo [3/3] Redefinindo TCP/IP...
 netsh int ip reset
 if errorlevel 1 (
     echo [ERRO] A redefinição de TCP/IP falhou.
+    set "FALHAS_REDE=1"
 ) else (
     echo [OK] Redefinição de TCP/IP concluída.
 )
-echo [INFO] Confira os resultados acima; reinicie o computador se solicitado.
+if "%FALHAS_REDE%"=="0" (
+    echo [OK] As três etapas de redefinição de rede foram concluídas sem falhas reportadas.
+) else (
+    echo [AVISO] A redefinição de rede terminou com uma ou mais falhas; confira o resultado individual acima.
+)
+echo [INFO] Reinicie o computador se solicitado.
 goto :eof
 
 :rede_cancelada
@@ -440,40 +542,37 @@ if not "%FALHA_MODO%"=="0" (
 
 echo.
 echo [OK] Etapas do modo completo terminaram sem falhas reportadas.
-echo O Windows receberá uma solicitação de reinício em 60 segundos.
-echo Aplicativos podem adiar o reinício para proteger arquivos não salvos.
-echo Pressione [C] para solicitar o cancelamento do reinício.
-shutdown /r /t 60
+echo Aplicativos podem impedir o reinício se houver trabalho não salvo.
+set "CONTAGEM_REINICIO=60"
+goto contar_reinicio
+
+:cancelar_reinicio
+echo [INFO] Reinício cancelado; nenhuma solicitação foi enviada ao Windows.
+set "MODO_COMPLETO="
+pause
+goto menu
+
+:contar_reinicio
+choice /c CN /n /t 1 /d N /m "Reinício em %CONTAGEM_REINICIO%s. [C]ancelar: "
+set "RESPOSTA_REINICIO=%errorlevel%"
+if "%RESPOSTA_REINICIO%"=="2" goto diminuir_contagem
+goto cancelar_reinicio
+
+:diminuir_contagem
+set /a CONTAGEM_REINICIO-=1
+if not "%CONTAGEM_REINICIO%"=="0" goto contar_reinicio
+echo.
+echo [INFO] Enviando solicitação de reinício sem forçar o fechamento de aplicativos...
+shutdown /r /t 0
 if errorlevel 1 (
-    echo [ERRO] Não foi possível agendar o reinício.
+    echo [ERRO] O Windows recusou a solicitação de reinício.
     set "MODO_COMPLETO="
     pause
     goto menu
 )
-
-choice /c CX /n /t 59 /d X /m " "
-if errorlevel 2 goto finalizar
-if errorlevel 1 goto cancelar_reinicio
-shutdown /a >nul 2>&1
-if errorlevel 1 (
-    echo [AVISO] Não foi possível confirmar o cancelamento do reinício.
-) else (
-    echo [INFO] Solicitação de reinício cancelada.
-)
+echo [INFO] Solicitação enviada. Aplicativos podem adiá-la para proteger arquivos não salvos.
 set "MODO_COMPLETO="
-pause
-goto menu
-
-:cancelar_reinicio
-shutdown /a >nul 2>&1
-if errorlevel 1 (
-    echo [ERRO] Não foi possível cancelar o reinício. O Windows ainda pode reiniciar.
-) else (
-    echo [OK] Reinício cancelado.
-)
-set "MODO_COMPLETO="
-pause
-goto menu
+goto finalizar
 
 :finalizar
 if defined CP_ORIGINAL chcp %CP_ORIGINAL% >nul 2>&1

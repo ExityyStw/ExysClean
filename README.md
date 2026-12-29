@@ -26,9 +26,10 @@ DISM (**Deployment Image Servicing and Management**) repara a imagem do Windows;
 
 ## — Reversibilidade e segurança 🛡️
 
-- O estado original é salvo em `%ProgramData%\ExysClean\settings-state.json` antes da primeira alteração. O arquivo é JSON validado, atualizado atomicamente e protegido por ACL para Administradores e SYSTEM. Um backup pendente não é substituído.
+- O estado original é salvo em `%ProgramData%\ExysClean\settings-state.json` antes da primeira alteração. Diretório e arquivo têm ACL, proprietário e permissões verificados; reparse points, ACLs inesperadas e JSON estruturalmente inválido interrompem a operação sem correção automática. Atualizações são atômicas e um backup pendente não é substituído.
+- Cada configuração aplicada registra progresso confirmado e a transição em andamento antes de alterar o sistema. O rollback só aceita o estado original, estados confirmados pelo ExysClean ou o resultado registrado da transição atual. Alterações externas não reconhecidas permanecem intactas e o backup é retido para nova tentativa quando houver dúvida.
 - O estado registra o SID do usuário. Restauração HKCU só ocorre para o mesmo SID; se o programa for executado com credenciais de outra conta, não aplica o backup de uma conta diferente.
-- SysMain preserva tipo de inicialização, inicialização automática atrasada e estado ativo/parado. A restauração evita iniciar um serviço originalmente parado e confirma o resultado.
+- SysMain preserva tipo de inicialização, inicialização automática atrasada e estado ativo/parado. Estados pendentes são aguardados com timeout e confirmação; a restauração evita iniciar um serviço originalmente parado e mantém o backup se o serviço não puder ser recuperado.
 - O GUID do plano de energia ativo é salvo. Um plano preexistente não é removido; um plano criado pelo ExysClean só pode ser removido após restaurar o original e confirmar que o plano criado não está ativo.
 - Os estados HKCU e HKLM da política do Copilot são guardados separadamente, incluindo tipo e dado originais. A restauração não exclui chaves que contenham outros valores.
 - Antes de restaurar, o programa compara o estado atual ao estado esperado. Alterações independentes são preservadas e o backup permanece disponível quando há conflito ou falha.
@@ -50,6 +51,8 @@ As etapas usam `[OK]`, `[AVISO]`, `[FALHA]`, `[PARCIAL]`, `[IGNORADO]`, `[CANCEL
 | `3` | Resultado parcial, conflito de restauração ou reinicialização/atenção pendente. |
 | `4` | Problema interno, backup inválido/inacessível ou incompatibilidade de SID durante a restauração. |
 
+Na opção de restauração, a ausência de backup é exibida como `[IGNORADO]` e retorna `2`; o Batch volta ao menu sem registrar isso como falha. Se o backup desaparecer entre a listagem e a confirmação, a restauração também é ignorada.
+
 O código de saída representa o resultado mais grave ocorrido durante a sessão. No modo completo, falhas, resultados parciais e pendências impedem o agendamento do reinício.
 
 ## — Requisitos e execução 🚀
@@ -62,7 +65,7 @@ Execute `ExysClean.bat` como administrador. Use CMD clássico ou Windows Termina
 
 ## — Testes e validação
 
-Os testes automatizados usam mocks para estado, registro, serviços, Lixeira e cache; não limpam arquivos reais, não alteram o registro/serviços e não agendam reinício. Para executá-los em Windows PowerShell 5.1, a partir da raiz:
+Os testes automatizados mantêm as funções reais de aplicação/restauração sob teste e simulam ACLs, registro, serviços, energia, Lixeira e cache. O arquivo de estado é exercitado em uma pasta temporária; não alteram o registro/serviços do Windows nem limpam arquivos de produção ou agendam reinício. Para executá-los em Windows PowerShell 5.1, a partir da raiz:
 
 ```powershell
 powershell.exe -NoProfile -File .\tests\Test-ExysClean.ps1
@@ -75,10 +78,11 @@ Esses testes não substituem validação do sistema operacional. A execução au
 | Windows 10 e 11; CMD clássico e Windows Terminal | Menu, codificação, saída do processo e permissões de administrador. |
 | Idiomas diferentes | Plano de energia reconhecido pelo GUID; CHKDSK e confirmações sem depender do idioma da saída. |
 | Permissões insuficientes e PowerShell ausente/bloqueado | Falha explícita, sem alteração ou fallback destrutivo. |
-| Serviços ativos/parados e dependentes ativos | Cache do Windows Update, interrupção conservadora e restauração após sucesso/falha. |
+| Serviços ativos/parados, StopPending/StartPending, transições lentas e timeout | SysMain e serviços do Windows Update; confirmar estado final, recuperação de serviços originalmente ativos e ausência de inicialização dos originalmente parados. |
 | Arquivos em uso, caminhos com espaços e acessos negados | Limpeza TEMP, itens residuais e resultado parcial sem alterar permissões. |
 | Unidades múltiplas e usuários diferentes | Lixeira por conta/unidade; SID diferente deve impedir restauração HKCU. |
-| Backup ausente, corrompido ou com conflitos | Mensagens, retenção do estado e recuperação após falha parcial. |
+| Backup ausente, corrompido, SID incompatível ou com conflito externo | Mensagens/códigos, retenção do estado e recuperação após falha parcial. |
+| ACL insegura, proprietário inesperado, arquivo/diretório preexistente e reparse point | Operação deve parar sem reparar permissões nem substituir dados preexistentes. |
 | Snapshot antes de qualquer alteração | DISM/SFC, CHKDSK/agendamento, política de registro, energia e reinicialização. |
 
 ## — Limitações

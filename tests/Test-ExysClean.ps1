@@ -2,7 +2,6 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.ServiceProcess
 $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'ExysClean.Settings.ps1'
 . $helper
-$script:RealSetExysSetting = (Get-Command Set-ExysSetting -CommandType Function).ScriptBlock
 
 $script:TestRoot = Join-Path $env:TEMP ('ExysClean Tests & [3.2]-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($script:TestRoot)
@@ -24,6 +23,22 @@ $script:MockRecycleDrives = @()
 $script:MockRecycleCalls = @()
 $script:MockRecycleEmpty = @{}
 $script:MockRecycleFailure = ''
+$script:MockInsecureDirectoryAcl = $false
+$script:MockInsecureFileAcl = $false
+$script:MockUnexpectedAclOwner = $false
+$script:MockStateReplaceFailure = $false
+$script:MockPostReplaceAclFailure = $false
+$script:MockUnsafeAclPath = ''
+$script:MockAtomicBackupPath = ''
+$script:MockExternalCopilotBeforeApply = $false
+$script:MockExternalSysMainDuringRollback = $false
+$script:MockSysMainDependents = @()
+$script:MockServiceTransitions = @{}
+$script:MockStopTransitions = @{}
+$script:MockStartTransitions = @{}
+$script:MockNeverCompleteUpdateServices = @()
+$script:MockNeverCompleteSysMainStop = $false
+$script:ExysServiceTimeoutSeconds = 30
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -51,11 +66,68 @@ function Invoke-Test {
     }
 }
 
-function Ensure-ExysStateDirectory {
+function Get-ExysAclSnapshot {
     param([string]$Path)
-    $directory = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-        [void][IO.Directory]::CreateDirectory($directory)
+    $isDirectory = [IO.Directory]::Exists($Path)
+    $ownerSid = if ($script:MockUnexpectedAclOwner) { 'S-1-1-0' } else { 'S-1-5-32-544' }
+    if (($isDirectory -and $script:MockInsecureDirectoryAcl) -or
+        (-not $isDirectory -and ($script:MockInsecureFileAcl -or $Path -eq $script:MockUnsafeAclPath))) {
+        return @{
+            OwnerSid = $ownerSid
+            Protected = $true
+            Rules = @()
+        }
+    }
+    $inheritance = if ($isDirectory) {
+        [int]([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    }
+    else {
+        [int][Security.AccessControl.InheritanceFlags]::None
+    }
+    return @{
+        OwnerSid = $ownerSid
+        Protected = $true
+        Rules = @(
+            @{
+                Sid = 'S-1-5-18'
+                Rights = [long][Security.AccessControl.FileSystemRights]::FullControl
+                Access = 'Allow'
+                Inherited = $false
+                Inheritance = $inheritance
+                Propagation = [int][Security.AccessControl.PropagationFlags]::None
+            },
+            @{
+                Sid = 'S-1-5-32-544'
+                Rights = [long][Security.AccessControl.FileSystemRights]::FullControl
+                Access = 'Allow'
+                Inherited = $false
+                Inheritance = $inheritance
+                Propagation = [int][Security.AccessControl.PropagationFlags]::None
+            }
+        )
+    }
+}
+
+function Set-ExysStateFileAcl {
+    param([string]$Path)
+}
+
+function Replace-ExysStateFile {
+    param([string]$Source, [string]$Destination, [string]$Backup)
+    if ($script:MockStateReplaceFailure) {
+        $script:MockStateReplaceFailure = $false
+        throw 'Mock atomic replace failure.'
+    }
+    if ($Source -eq $script:MockAtomicBackupPath -and $script:MockAtomicBackupPath) {
+        $script:MockUnsafeAclPath = ''
+        $script:MockAtomicBackupPath = ''
+    }
+    [IO.File]::Replace($Source, $Destination, $Backup)
+    if ($script:MockPostReplaceAclFailure) {
+        $script:MockPostReplaceAclFailure = $false
+        $script:MockUnsafeAclPath = $Destination
+        $script:MockAtomicBackupPath = $Backup
     }
 }
 
@@ -64,7 +136,11 @@ function Get-ExysCurrentSid {
 }
 
 function Get-ExysSysMainSnapshot {
-    return (ConvertTo-ExysPlainData $script:MockSettings['SysMain'])
+    $snapshot = ConvertTo-ExysPlainData $script:MockSettings['SysMain']
+    if (-not $snapshot.Contains('ServiceStatus')) {
+        $snapshot.ServiceStatus = if ($snapshot.Running) { 'Running' } else { 'Stopped' }
+    }
+    return $snapshot
 }
 
 function Get-ExysActivePowerPlan {
@@ -106,11 +182,21 @@ function Get-ExysRegistrySnapshot {
 
 function Set-ExysRegistrySnapshot {
     param([string]$Hive, [System.Collections.IDictionary]$Snapshot)
+    if ($script:MockApplyFailure -eq "Copilot$Hive" -and
+        $Snapshot.ValueExists -and $Snapshot.Kind -eq 'DWord' -and [int]$Snapshot.Data -eq 1) {
+        if ($script:MockExternalSysMainDuringRollback) {
+            $script:MockSettings.SysMain.StartValue = 3
+        }
+        throw 'Mock application failure.'
+    }
     $script:MockSettings["Copilot$Hive"] = ConvertTo-ExysPlainData $Snapshot
 }
 
 function Set-ExysServiceStartType {
     param([int]$StartValue)
+    if ($script:MockApplyFailure -eq 'SysMain' -and $StartValue -eq 4) {
+        throw 'Mock SysMain application failure.'
+    }
     $script:MockSettings['SysMain'].StartValue = $StartValue
 }
 
@@ -129,55 +215,116 @@ function Start-Service {
         if ($script:MockSettings.SysMain.StartValue -eq 4) {
             throw 'Mock cannot start a disabled service.'
         }
-        $script:MockSettings['SysMain'].Running = $true
+        if ($script:MockStartTransitions.ContainsKey($Name)) {
+            $script:MockSettings['SysMain'].ServiceStatus = 'StartPending'
+            $script:MockServiceTransitions[$Name] = @($script:MockStartTransitions[$Name])
+            $script:MockStartTransitions.Remove($Name)
+        }
+        else {
+            $script:MockSettings['SysMain'].Running = $true
+            $script:MockSettings['SysMain'].ServiceStatus = 'Running'
+        }
         return
     }
     if ($script:MockStartFailure -eq $Name) {
         throw 'Mock update service start failure.'
     }
-    $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::Running
+    if ($script:MockStartTransitions.ContainsKey($Name)) {
+        $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::StartPending
+        $script:MockServiceTransitions[$Name] = @($script:MockStartTransitions[$Name])
+        $script:MockStartTransitions.Remove($Name)
+    }
+    else {
+        $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::Running
+    }
 }
 
 function Stop-Service {
     param([string]$Name, [string]$ErrorAction)
     if ($Name -eq 'SysMain') {
-        $script:MockSettings['SysMain'].Running = $false
+        if ($script:MockExternalCopilotBeforeApply) {
+            $script:MockSettings.CopilotHKCU = @{
+                KeyExists = $true
+                ValueExists = $true
+                Kind = 'DWord'
+                Data = 7
+            }
+        }
+        if ($script:MockNeverCompleteSysMainStop -or $script:MockStopTransitions.ContainsKey($Name)) {
+            $script:MockSettings['SysMain'].ServiceStatus = 'StopPending'
+            $script:MockSettings['SysMain'].Running = $false
+            if ($script:MockStopTransitions.ContainsKey($Name)) {
+                $script:MockServiceTransitions[$Name] = @($script:MockStopTransitions[$Name])
+                $script:MockStopTransitions.Remove($Name)
+            }
+        }
+        else {
+            $script:MockSettings['SysMain'].Running = $false
+            $script:MockSettings['SysMain'].ServiceStatus = 'Stopped'
+        }
         return
     }
     if ($script:MockStopFailure -eq $Name) {
         throw 'Mock update service stop failure.'
     }
-    $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped
+    if ($script:MockNeverCompleteUpdateServices -contains $Name) {
+        $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::StopPending
+    }
+    elseif ($script:MockStopTransitions.ContainsKey($Name)) {
+        $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::StopPending
+        $script:MockServiceTransitions[$Name] = @($script:MockStopTransitions[$Name])
+        $script:MockStopTransitions.Remove($Name)
+    }
+    else {
+        $script:MockUpdateServices[$Name].Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped
+    }
 }
 
 function Get-Service {
     param([string]$Name, [string]$ErrorAction)
+    if ($Name -eq 'SysMain') {
+        $statusName = $script:MockSettings.SysMain.ServiceStatus
+        if ($script:MockNeverCompleteSysMainStop -and $statusName -eq 'StopPending') {
+            $statusName = 'StopPending'
+        }
+        elseif ($script:MockServiceTransitions.ContainsKey($Name) -and
+            $script:MockServiceTransitions[$Name].Count -gt 0) {
+            $statusName = [string]$script:MockServiceTransitions[$Name][0]
+            $script:MockServiceTransitions[$Name] = @($script:MockServiceTransitions[$Name] | Select-Object -Skip 1)
+            $script:MockSettings.SysMain.ServiceStatus = $statusName
+            $script:MockSettings.SysMain.Running = ($statusName -eq 'Running')
+        }
+        return [pscustomobject]@{
+            Name = $Name
+            Status = [System.ServiceProcess.ServiceControllerStatus]::Parse(
+                [System.ServiceProcess.ServiceControllerStatus],
+                $statusName
+            )
+            DependentServices = @($script:MockSysMainDependents)
+        }
+    }
     if (-not $script:MockUpdateServices.ContainsKey($Name)) {
         return $null
     }
     $service = $script:MockUpdateServices[$Name]
+    if ($script:MockNeverCompleteUpdateServices -contains $Name -and
+        $service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StopPending) {
+        $service.Status = [System.ServiceProcess.ServiceControllerStatus]::StopPending
+    }
+    elseif ($script:MockServiceTransitions.ContainsKey($Name) -and
+        $script:MockServiceTransitions[$Name].Count -gt 0) {
+        $nextStatus = [string]$script:MockServiceTransitions[$Name][0]
+        $script:MockServiceTransitions[$Name] = @($script:MockServiceTransitions[$Name] | Select-Object -Skip 1)
+        $service.Status = [System.ServiceProcess.ServiceControllerStatus]::Parse(
+            [System.ServiceProcess.ServiceControllerStatus],
+            $nextStatus
+        )
+    }
     return [pscustomobject]@{
         Name = $Name
         Status = $service.Status
         DependentServices = @($service.DependentServices)
     }
-}
-
-function Set-ExysSetting {
-    param(
-        [string]$Name,
-        [System.Collections.IDictionary]$Entry,
-        [System.Collections.IDictionary]$State,
-        [string]$Path
-    )
-    if ($script:MockApplyFailure -eq $Name) {
-        throw 'Mock application failure.'
-    }
-    if ($Name -eq 'PowerPlan') {
-        & $script:RealSetExysSetting @PSBoundParameters
-        return
-    }
-    $script:MockSettings[$Name] = ConvertTo-ExysPlainData $Entry.Expected
 }
 
 function Test-ExysUpdateCacheDirectory {
@@ -235,6 +382,7 @@ function Reset-TestState {
             StartKind = 'DWord'
             DelayedAutoStart = @{ Exists = $true; Kind = 'DWord'; Data = 1 }
             Running = $true
+            ServiceStatus = 'Running'
         }
         PowerPlan = '11111111-1111-1111-1111-111111111111'
         CopilotHKCU = @{ KeyExists = $false; ValueExists = $false; Kind = ''; Data = $null }
@@ -255,6 +403,22 @@ function Reset-TestState {
     $script:MockRecycleCalls = @()
     $script:MockRecycleEmpty = @{}
     $script:MockRecycleFailure = ''
+    $script:MockInsecureDirectoryAcl = $false
+    $script:MockInsecureFileAcl = $false
+    $script:MockUnexpectedAclOwner = $false
+    $script:MockStateReplaceFailure = $false
+    $script:MockPostReplaceAclFailure = $false
+    $script:MockUnsafeAclPath = ''
+    $script:MockAtomicBackupPath = ''
+    $script:MockExternalCopilotBeforeApply = $false
+    $script:MockExternalSysMainDuringRollback = $false
+    $script:MockSysMainDependents = @()
+    $script:MockServiceTransitions = @{}
+    $script:MockStopTransitions = @{}
+    $script:MockStartTransitions = @{}
+    $script:MockNeverCompleteUpdateServices = @()
+    $script:MockNeverCompleteSysMainStop = $false
+    $script:ExysServiceTimeoutSeconds = 30
 }
 
 function New-MockUpdateService {
@@ -309,6 +473,64 @@ Invoke-Test 'backup write failure prevents settings mutation' {
     Assert-True $script:MockSettings.SysMain.Running 'SysMain was stopped without a durable backup.'
 }
 
+Invoke-Test 'insecure state directory ACL prevents backup and settings changes' {
+    Reset-TestState
+    $script:MockInsecureDirectoryAcl = $true
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 4 'Unsafe directory ACL was not rejected.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'SysMain changed despite an unsafe state-directory ACL.'
+    Assert-True $script:MockSettings.SysMain.Running 'SysMain was stopped despite an unsafe state-directory ACL.'
+    Assert-True (-not (Test-Path -LiteralPath $script:ExysTestStatePath)) 'State was created in a directory with an unsafe ACL.'
+}
+
+Invoke-Test 'unexpected state-directory owner is rejected' {
+    Reset-TestState
+    $script:MockUnexpectedAclOwner = $true
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 4 'Unexpected directory owner was not rejected.'
+    Assert-True $script:MockSettings.SysMain.Running 'Unexpected directory owner allowed SysMain to be changed.'
+    Assert-True (-not (Test-Path -LiteralPath $script:ExysTestStatePath)) 'State was created under an unexpected owner.'
+}
+
+Invoke-Test 'preexisting state file with an insecure ACL is rejected without repair' {
+    Reset-TestState
+    $state = New-ExysState $script:MockCurrentSid
+    Write-ExysState -Path $script:ExysTestStatePath -State $state -CreateNew
+    $originalContent = [IO.File]::ReadAllText($script:ExysTestStatePath)
+    $script:MockInsecureFileAcl = $true
+    Assert-Equal (Invoke-ExysRestore) 4 'Preexisting insecure state-file ACL was not rejected.'
+    Assert-Equal ([IO.File]::ReadAllText($script:ExysTestStatePath)) $originalContent 'Unsafe preexisting state file was modified.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'Unsafe state-file ACL allowed a settings change.'
+}
+
+Invoke-Test 'failed atomic replacement retains the prior recoverable state' {
+    Reset-TestState
+    $state = New-ExysState $script:MockCurrentSid
+    Write-ExysState -Path $script:ExysTestStatePath -State $state -CreateNew
+    $originalContent = [IO.File]::ReadAllText($script:ExysTestStatePath)
+    $script:MockStateReplaceFailure = $true
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 4 'Atomic replacement failure returned the wrong result.'
+    Assert-Equal ([IO.File]::ReadAllText($script:ExysTestStatePath)) $originalContent 'Atomic failure replaced the previous state.'
+    Assert-Equal (Read-ExysState $script:ExysTestStatePath).Items.Count 0 'Previous state could not be read after atomic failure.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'Atomic failure changed SysMain.'
+}
+
+Invoke-Test 'unsafe replacement ACL restores the previous state file' {
+    Reset-TestState
+    $state = New-ExysState $script:MockCurrentSid
+    Write-ExysState -Path $script:ExysTestStatePath -State $state -CreateNew
+    $originalContent = [IO.File]::ReadAllText($script:ExysTestStatePath)
+    $script:MockPostReplaceAclFailure = $true
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 4 'Unsafe post-replacement ACL was not reported.'
+    Assert-Equal ([IO.File]::ReadAllText($script:ExysTestStatePath)) $originalContent 'Previous state was not restored after post-replacement ACL failure.'
+    Assert-Equal (Read-ExysState $script:ExysTestStatePath).Items.Count 0 'Restored previous state is not readable.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'ACL failure changed SysMain.'
+}
+
+Invoke-Test 'missing backup is reported as ignored rather than an internal error' {
+    Reset-TestState
+    Assert-Equal (Invoke-ExysDescribeState) 2 'Missing backup description did not return the ignored code.'
+    Assert-Equal (Invoke-ExysRestore) 2 'Missing backup restore did not return the ignored code.'
+}
+
 Invoke-Test 'corrupt state is rejected without system changes' {
     Reset-TestState
     [IO.File]::WriteAllText($script:ExysTestStatePath, '{ invalid json')
@@ -335,6 +557,7 @@ Invoke-Test 'SysMain originally stopped remains stopped' {
     Reset-TestState
     $script:MockSettings.SysMain.StartValue = 3
     $script:MockSettings.SysMain.Running = $false
+    $script:MockSettings.SysMain.ServiceStatus = 'Stopped'
     $code = Invoke-ExysApply -Names @('SysMain')
     Assert-Equal $code 0 'SysMain apply mock did not succeed.'
     $code = Invoke-ExysRestore
@@ -342,6 +565,40 @@ Invoke-Test 'SysMain originally stopped remains stopped' {
     Assert-Equal $script:MockSettings.SysMain.StartValue 3 'Original manual startup type was not restored.'
     Assert-True (-not $script:MockSettings.SysMain.Running) 'Originally stopped SysMain was started.'
     Assert-Equal $script:MockStartCalls 0 'Start-Service was called for an originally stopped service.'
+}
+
+Invoke-Test 'SysMain waits for a delayed StopPending transition' {
+    Reset-TestState
+    $script:MockStopTransitions.SysMain = @('StopPending', 'StopPending', 'Stopped')
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 0 'Slow SysMain stop did not finish successfully.'
+    Assert-Equal $script:MockSettings.SysMain.ServiceStatus 'Stopped' 'SysMain was not confirmed stopped after the pending transition.'
+    $script:MockStartTransitions.SysMain = @('StartPending', 'Running')
+    Assert-Equal (Invoke-ExysRestore) 0 'SysMain did not restore after a delayed transition.'
+    Assert-True $script:MockSettings.SysMain.Running 'SysMain was not returned to its original running state.'
+}
+
+Invoke-Test 'SysMain waits for an initially pending service before creating its backup' {
+    Reset-TestState
+    $script:MockSettings.SysMain.Running = $false
+    $script:MockSettings.SysMain.ServiceStatus = 'StartPending'
+    $script:MockServiceTransitions.SysMain = @('StartPending', 'Running')
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 0 'SysMain initial pending state was not resolved.'
+    Assert-True (Read-ExysState $script:ExysTestStatePath).Items.SysMain.Original.Running 'Backup did not capture the confirmed original running state.'
+    Assert-Equal (Invoke-ExysRestore) 0 'SysMain did not restore after resolving its initial pending state.'
+}
+
+Invoke-Test 'SysMain stop timeout retains recovery state without accepting a pending state' {
+    Reset-TestState
+    $script:ExysServiceTimeoutSeconds = 0.05
+    $script:MockNeverCompleteSysMainStop = $true
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 3 'SysMain stop timeout was not reported as partial.'
+    Assert-True (Test-Path -LiteralPath $script:ExysTestStatePath -PathType Leaf) 'Timeout discarded SysMain recovery data.'
+    Assert-Equal $script:MockSettings.SysMain.ServiceStatus 'StopPending' 'Mock did not preserve the pending state.'
+    $script:MockNeverCompleteSysMainStop = $false
+    $script:MockSettings.SysMain.ServiceStatus = 'Stopped'
+    $script:MockSettings.SysMain.Running = $false
+    Assert-Equal (Invoke-ExysRestore) 0 'SysMain could not recover after its transition completed.'
+    Assert-True $script:MockSettings.SysMain.Running 'SysMain remained stopped after later recovery.'
 }
 
 Invoke-Test 'originally running disabled SysMain is restored without starting it disabled' {
@@ -419,6 +676,32 @@ Invoke-Test 'Copilot existing value restores original kind and data' {
     Assert-Equal $script:MockSettings.CopilotHKCU.Data '%SystemRoot%' 'Registry data was not preserved exactly.'
 }
 
+Invoke-Test 'Copilot HKLM restores an existing binary value and an empty existing key' {
+    Reset-TestState
+    $script:MockSettings.CopilotHKLM = @{
+        KeyExists = $true
+        ValueExists = $true
+        Kind = 'Binary'
+        Data = [byte[]]@(1, 7, 255)
+    }
+    Assert-Equal (Invoke-ExysApply -Names @('CopilotHKLM')) 0 'HKLM Copilot apply did not succeed.'
+    Assert-Equal (Invoke-ExysRestore) 0 'HKLM Copilot restore did not succeed.'
+    Assert-True $script:MockSettings.CopilotHKLM.KeyExists 'An originally existing HKLM key was removed.'
+    Assert-Equal $script:MockSettings.CopilotHKLM.Kind 'Binary' 'HKLM REG_BINARY kind was not restored.'
+    Assert-Equal ($script:MockSettings.CopilotHKLM.Data -join ',') '1,7,255' 'HKLM REG_BINARY bytes were not restored.'
+
+    $script:MockSettings.CopilotHKLM = @{
+        KeyExists = $true
+        ValueExists = $false
+        Kind = ''
+        Data = $null
+    }
+    Assert-Equal (Invoke-ExysApply -Names @('CopilotHKLM')) 0 'HKLM missing-value apply did not succeed.'
+    Assert-Equal (Invoke-ExysRestore) 0 'HKLM missing-value restore did not succeed.'
+    Assert-True $script:MockSettings.CopilotHKLM.KeyExists 'An originally existing empty HKLM key was removed.'
+    Assert-True (-not $script:MockSettings.CopilotHKLM.ValueExists) 'A nonexistent HKLM value was created during restore.'
+}
+
 Invoke-Test 'registry binary and multi-string values retain their CLR array types' {
     Reset-TestState
     $binary = ConvertTo-ExysRegistryData 'Binary' @(1, 2, 255)
@@ -438,6 +721,36 @@ Invoke-Test 'independent Copilot edit is preserved and backup retained' {
     Assert-Equal $code 3 'Conflicting restore was not classified as partial.'
     Assert-Equal $script:MockSettings.CopilotHKCU.Data 7 'Independent registry edit was overwritten.'
     Assert-True (Test-Path -LiteralPath $script:ExysTestStatePath -PathType Leaf) 'Backup was not retained after a conflict.'
+}
+
+Invoke-Test 'external edit after backup but before item application is not rolled back' {
+    Reset-TestState
+    $script:MockExternalCopilotBeforeApply = $true
+    $code = Invoke-ExysApply -Names @('SysMain', 'CopilotHKCU')
+    Assert-Equal $code 3 'External edit during the multi-item apply was not reported as partial.'
+    Assert-Equal $script:MockSettings.CopilotHKCU.Data 7 'External Copilot edit was overwritten by rollback.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'Unrelated successfully applied SysMain item was not rolled back.'
+    Assert-True $script:MockSettings.SysMain.Running 'SysMain was not restored after the external edit.'
+    $saved = Read-ExysState $script:ExysTestStatePath
+    Assert-True $saved.Items.ContainsKey('CopilotHKCU') 'Recovery backup for the conflicting item was lost.'
+    Assert-True (-not $saved.Items.ContainsKey('SysMain')) 'Successfully rolled-back SysMain remained pending.'
+}
+
+Invoke-Test 'external edit during rollback is preserved and later recovery is possible' {
+    Reset-TestState
+    $script:MockApplyFailure = 'CopilotHKCU'
+    $script:MockExternalSysMainDuringRollback = $true
+    $code = Invoke-ExysApply -Names @('SysMain', 'CopilotHKCU')
+    Assert-Equal $code 3 'External edit during rollback was not reported as partial.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 3 'Rollback overwrote an independent SysMain edit.'
+    $saved = Read-ExysState $script:ExysTestStatePath
+    Assert-True $saved.Items.ContainsKey('SysMain') 'Pending SysMain recovery data was discarded.'
+    $script:MockSettings.SysMain.StartValue = 4
+    $script:MockApplyFailure = ''
+    $script:MockExternalSysMainDuringRollback = $false
+    Assert-Equal (Invoke-ExysRestore) 0 'A later restore could not recover from the known ExysClean state.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'Later recovery did not restore the original startup type.'
+    Assert-True $script:MockSettings.SysMain.Running 'Later recovery did not restore the original running state.'
 }
 
 Invoke-Test 'backup for one item is preserved when another item is added' {
@@ -465,6 +778,15 @@ Invoke-Test 'partial apply rolls back already changed items' {
     Assert-Equal $script:MockSettings.SysMain.StartValue 2 'SysMain rollback did not restore the original startup type.'
     Assert-True $script:MockSettings.SysMain.Running 'SysMain rollback did not restore the original running state.'
     Assert-True (-not (Test-Path -LiteralPath $script:ExysTestStatePath)) 'Successful rollback left a pending backup.'
+}
+
+Invoke-Test 'SysMain partial apply is rolled back using journaled progress' {
+    Reset-TestState
+    $script:MockApplyFailure = 'SysMain'
+    Assert-Equal (Invoke-ExysApply -Names @('SysMain')) 2 'Partial SysMain application was not classified as rolled back.'
+    Assert-Equal $script:MockSettings.SysMain.StartValue 2 'Partial SysMain apply did not restore startup type.'
+    Assert-True $script:MockSettings.SysMain.Running 'Partial SysMain apply did not restore its running state.'
+    Assert-True (-not (Test-Path -LiteralPath $script:ExysTestStatePath)) 'Successful SysMain rollback retained a backup.'
 }
 
 Invoke-Test 'failed rollback preserves state for later recovery' {
@@ -521,6 +843,32 @@ Invoke-Test 'cache cleanup restores only originally running services' {
     Assert-Equal $script:MockUpdateServices.wuauserv.Status ([System.ServiceProcess.ServiceControllerStatus]::Running) 'wuauserv was not restored.'
     Assert-Equal $script:MockUpdateServices.bits.Status ([System.ServiceProcess.ServiceControllerStatus]::Stopped) 'Originally stopped BITS was started.'
     Assert-Equal $script:MockUpdateServices.dosvc.Status ([System.ServiceProcess.ServiceControllerStatus]::Running) 'DoSvc was not restored.'
+}
+
+Invoke-Test 'Windows Update service waits for a delayed stop transition' {
+    Reset-TestState
+    New-MockUpdateService 'wuauserv' ([System.ServiceProcess.ServiceControllerStatus]::Running)
+    $script:MockStopTransitions.wuauserv = @('StopPending', 'StopPending', 'Stopped')
+    $script:MockStartTransitions.wuauserv = @('StartPending', 'Running')
+    Assert-Equal (Invoke-ExysClearUpdateCache) 0 'Delayed Windows Update service stop did not complete.'
+    Assert-Equal $script:MockUpdateServices.wuauserv.Status ([System.ServiceProcess.ServiceControllerStatus]::Running) 'Originally active service was not restored after a delayed stop.'
+}
+
+Invoke-Test 'Windows Update service waits for an initially pending state' {
+    Reset-TestState
+    New-MockUpdateService 'wuauserv' ([System.ServiceProcess.ServiceControllerStatus]::StartPending)
+    $script:MockServiceTransitions.wuauserv = @('StartPending', 'Running')
+    Assert-Equal (Invoke-ExysClearUpdateCache) 0 'Initial Windows Update service pending state was not resolved.'
+    Assert-Equal $script:MockUpdateServices.wuauserv.Status ([System.ServiceProcess.ServiceControllerStatus]::Running) 'Originally active pending service was not restored.'
+}
+
+Invoke-Test 'Windows Update service timeout attempts restoration of originally active service' {
+    Reset-TestState
+    $script:ExysServiceTimeoutSeconds = 0.05
+    New-MockUpdateService 'wuauserv' ([System.ServiceProcess.ServiceControllerStatus]::Running)
+    $script:MockNeverCompleteUpdateServices = @('wuauserv')
+    Assert-Equal (Invoke-ExysClearUpdateCache) 2 'Service timeout with successful state restoration returned the wrong code.'
+    Assert-Equal $script:MockUpdateServices.wuauserv.Status ([System.ServiceProcess.ServiceControllerStatus]::Running) 'Timed-out stop did not attempt to restore the originally active service.'
 }
 
 Invoke-Test 'active dependent service prevents cache service interruption' {

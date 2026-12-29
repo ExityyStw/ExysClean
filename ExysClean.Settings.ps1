@@ -8,6 +8,7 @@
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $script:ExysTestStatePath = $null
+$script:ExysServiceTimeoutSeconds = 30
 
 function Get-ExysStatePath {
     if ($script:ExysTestStatePath) {
@@ -113,6 +114,50 @@ function Test-ExysRegistryValueData {
     }
 }
 
+function Test-ExysItemSnapshotStructure {
+    param(
+        [string]$Name,
+        $Snapshot
+    )
+
+    if ($Name -eq 'PowerPlan') {
+        return ($Snapshot -is [string] -and
+            $Snapshot -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')
+    }
+    if ($Snapshot -isnot [System.Collections.IDictionary]) {
+        return $false
+    }
+    if ($Name -eq 'SysMain') {
+        if (-not (Test-ExysRequiredFields $Snapshot @('StartValue', 'StartKind', 'DelayedAutoStart', 'Running')) -or
+            $Snapshot.StartValue -notin @(0, 1, 2, 3, 4) -or
+            $Snapshot.StartKind -notin @('DWord', 'QWord') -or
+            $Snapshot.Running -isnot [bool] -or
+            $Snapshot.DelayedAutoStart -isnot [System.Collections.IDictionary] -or
+            -not (Test-ExysRequiredFields $Snapshot.DelayedAutoStart @('Exists', 'Kind', 'Data')) -or
+            $Snapshot.DelayedAutoStart.Exists -isnot [bool]) {
+            return $false
+        }
+        if ($Snapshot.Contains('ServiceStatus') -and
+            ($Snapshot.ServiceStatus -notin @('Stopped', 'StartPending', 'StopPending', 'Running', 'ContinuePending', 'PausePending', 'Paused') -or
+                $Snapshot.Running -ne ($Snapshot.ServiceStatus -eq 'Running'))) {
+            return $false
+        }
+        if ($Snapshot.DelayedAutoStart.Exists) {
+            return (Test-ExysRegistryValueData -Kind ([string]$Snapshot.DelayedAutoStart.Kind) -Data $Snapshot.DelayedAutoStart.Data)
+        }
+        return ($Snapshot.DelayedAutoStart.Kind -eq '' -and $null -eq $Snapshot.DelayedAutoStart.Data)
+    }
+    if (-not (Test-ExysRequiredFields $Snapshot @('KeyExists', 'ValueExists', 'Kind', 'Data')) -or
+        $Snapshot.KeyExists -isnot [bool] -or $Snapshot.ValueExists -isnot [bool]) {
+        return $false
+    }
+    if ($Snapshot.ValueExists) {
+        return ($Snapshot.KeyExists -and
+            (Test-ExysRegistryValueData -Kind ([string]$Snapshot.Kind) -Data $Snapshot.Data))
+    }
+    return ($Snapshot.Kind -eq '' -and $null -eq $Snapshot.Data)
+}
+
 function Test-ExysStateStructure {
     param([System.Collections.IDictionary]$State)
 
@@ -152,7 +197,7 @@ function Test-ExysStateStructure {
             -not (Test-ExysRequiredFields $entry @('Original', 'Expected', 'Status'))) {
             return $false
         }
-        if ($entry.Status -notin @('Pending', 'Applied', 'Partial')) {
+        if ($entry.Status -notin @('Pending', 'Applying', 'Applied', 'Partial')) {
             return $false
         }
 
@@ -169,6 +214,12 @@ function Test-ExysStateStructure {
                     -not (Test-ExysRequiredFields $snapshot.DelayedAutoStart @('Exists', 'Kind', 'Data')) -or
                     $snapshot.DelayedAutoStart.Exists -isnot [bool]) {
                     return $false
+                }
+                if ($snapshot.Contains('ServiceStatus')) {
+                    if ($snapshot.ServiceStatus -notin @('Stopped', 'StartPending', 'StopPending', 'Running', 'ContinuePending', 'PausePending', 'Paused') -or
+                        $snapshot.Running -ne ($snapshot.ServiceStatus -eq 'Running')) {
+                        return $false
+                    }
                 }
                 if ($snapshot.DelayedAutoStart.Exists) {
                     $delayed = $snapshot.DelayedAutoStart
@@ -192,6 +243,9 @@ function Test-ExysStateStructure {
                 ($entry.CreatedGuid -notmatch $guidPattern -or $entry.CreatedGuid -ne $entry.Expected)) {
                 return $false
             }
+            if ($entry.Contains('CreatedConfirmed') -and $entry.CreatedConfirmed -isnot [bool]) {
+                return $false
+            }
         }
         else {
             foreach ($snapshot in @($entry.Original, $entry.Expected)) {
@@ -211,6 +265,74 @@ function Test-ExysStateStructure {
                 }
                 if (-not $snapshot.ValueExists -and
                     ($snapshot.Kind -ne '' -or $null -ne $snapshot.Data)) {
+                    return $false
+                }
+            }
+        }
+        if ($entry.Contains('Progress')) {
+            if ($entry.Progress -isnot [Array]) {
+                return $false
+            }
+            foreach ($snapshot in $entry.Progress) {
+                if ($name -eq 'PowerPlan') {
+                    if ($snapshot -isnot [string] -or $snapshot -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+                        return $false
+                    }
+                }
+                elseif ($name -eq 'SysMain') {
+                    if ($snapshot -isnot [System.Collections.IDictionary] -or
+                        -not (Test-ExysRequiredFields $snapshot @('StartValue', 'StartKind', 'DelayedAutoStart', 'Running')) -or
+                        $snapshot.StartValue -notin @(0, 1, 2, 3, 4) -or
+                        $snapshot.StartKind -notin @('DWord', 'QWord') -or
+                        $snapshot.Running -isnot [bool]) {
+                        return $false
+                    }
+                    if ($snapshot.Contains('ServiceStatus') -and
+                        ($snapshot.ServiceStatus -notin @('Stopped', 'StartPending', 'StopPending', 'Running', 'ContinuePending', 'PausePending', 'Paused') -or
+                            $snapshot.Running -ne ($snapshot.ServiceStatus -eq 'Running'))) {
+                        return $false
+                    }
+                }
+                else {
+                    if ($snapshot -isnot [System.Collections.IDictionary] -or
+                        -not (Test-ExysRequiredFields $snapshot @('KeyExists', 'ValueExists', 'Kind', 'Data')) -or
+                        $snapshot.KeyExists -isnot [bool] -or $snapshot.ValueExists -isnot [bool]) {
+                        return $false
+                    }
+                    if ($snapshot.ValueExists -and
+                        (-not $snapshot.KeyExists -or
+                            -not (Test-ExysRegistryValueData -Kind ([string]$snapshot.Kind) -Data $snapshot.Data))) {
+                        return $false
+                    }
+                    if (-not $snapshot.ValueExists -and
+                        ($snapshot.Kind -ne '' -or $null -ne $snapshot.Data)) {
+                        return $false
+                    }
+                }
+            }
+        }
+        if ($entry.Contains('InFlight') -and $null -ne $entry.InFlight) {
+            if ($entry.InFlight -isnot [System.Collections.IDictionary] -or
+                -not (Test-ExysRequiredFields $entry.InFlight @('Action'))) {
+                return $false
+            }
+            if ($entry.InFlight.Action -in @('CreatePlan', 'DeletePlan')) {
+                if ($name -ne 'PowerPlan' -or
+                    -not (Test-ExysRequiredFields $entry.InFlight @('Guid')) -or
+                    $entry.InFlight.Guid -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' -or
+                    $entry.InFlight.Guid -ne $entry.CreatedGuid) {
+                    return $false
+                }
+            }
+            else {
+                if ($entry.InFlight.Action -notin @(
+                    'StopService', 'SetStartType', 'SetActivePlan', 'SetPolicy',
+                    'RestoreStartType', 'RestoreRunningState', 'RestoreStoppedState',
+                    'TemporarilyEnableService', 'RestoreActivePlan', 'RestorePolicy'
+                ) -or
+                    -not (Test-ExysRequiredFields $entry.InFlight @('Before', 'After')) -or
+                    -not (Test-ExysItemSnapshotStructure $name $entry.InFlight.Before) -or
+                    -not (Test-ExysItemSnapshotStructure $name $entry.InFlight.After)) {
                     return $false
                 }
             }
@@ -242,52 +364,174 @@ function New-ExysStateDirectoryAcl {
     return $acl
 }
 
+function New-ExysStateFileAcl {
+    $systemSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminsSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($adminsSid)
+    foreach ($sid in @($systemSid, $adminsSid)) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        [void]$acl.AddAccessRule($rule)
+    }
+    return $acl
+}
+
+function Get-ExysPathAttributes {
+    param([string]$Path)
+
+    try {
+        return [IO.File]::GetAttributes($Path)
+    }
+    catch [IO.FileNotFoundException] {
+        return $null
+    }
+    catch [IO.DirectoryNotFoundException] {
+        return $null
+    }
+}
+
+function Get-ExysAclSnapshot {
+    param([string]$Path)
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {
+        @{
+            Sid = $_.IdentityReference.Value
+            Rights = [long]$_.FileSystemRights
+            Access = $_.AccessControlType.ToString()
+            Inherited = [bool]$_.IsInherited
+            Inheritance = [int]$_.InheritanceFlags
+            Propagation = [int]$_.PropagationFlags
+        }
+    })
+    return @{
+        OwnerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        Protected = [bool]$acl.AreAccessRulesProtected
+        Rules = $rules
+    }
+}
+
+function Assert-ExysRestrictedAcl {
+    param(
+        [string]$Path,
+        [switch]$Directory
+    )
+
+    $acl = Get-ExysAclSnapshot $Path
+    $adminSid = 'S-1-5-32-544'
+    $systemSid = 'S-1-5-18'
+    if ($acl.OwnerSid -notin @($adminSid, $systemSid)) {
+        throw "The state path owner is not Administrators or SYSTEM: $Path"
+    }
+    if (-not $acl.Protected) {
+        throw "The state path ACL inherits permissions and is not protected: $Path"
+    }
+
+    $expectedInheritance = if ($Directory) {
+        [int]([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    }
+    else {
+        [int][Security.AccessControl.InheritanceFlags]::None
+    }
+    $rules = @($acl.Rules)
+    if ($rules.Count -ne 2) {
+        throw "The state path ACL contains unexpected access rules: $Path"
+    }
+    $seen = @{}
+    foreach ($rule in $rules) {
+        if ($rule.Access -ne 'Allow' -or
+            $rule.Sid -notin @($adminSid, $systemSid) -or
+            $rule.Rights -ne [long][Security.AccessControl.FileSystemRights]::FullControl -or
+            $rule.Inherited -or
+            $rule.Inheritance -ne $expectedInheritance -or
+            $rule.Propagation -ne [int][Security.AccessControl.PropagationFlags]::None -or
+            $seen.ContainsKey($rule.Sid)) {
+            throw "The state path ACL grants unexpected access: $Path"
+        }
+        $seen[$rule.Sid] = $true
+    }
+    if (-not $seen.ContainsKey($adminSid) -or -not $seen.ContainsKey($systemSid)) {
+        throw "The state path ACL is missing Administrators or SYSTEM access: $Path"
+    }
+}
+
+function New-ExysStateDirectory {
+    param([string]$Path)
+
+    $acl = New-ExysStateDirectoryAcl $Path
+    [void][IO.Directory]::CreateDirectory($Path, $acl)
+}
+
+function Set-ExysStateFileAcl {
+    param([string]$Path)
+
+    [IO.File]::SetAccessControl($Path, (New-ExysStateFileAcl))
+}
+
+function Replace-ExysStateFile {
+    param(
+        [string]$Source,
+        [string]$Destination,
+        [string]$Backup
+    )
+
+    [IO.File]::Replace($Source, $Destination, $Backup)
+}
+
+function Move-ExysStateFile {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    [IO.File]::Move($Source, $Destination)
+}
+
+function Delete-ExysStateFile {
+    param([string]$Path)
+
+    [IO.File]::Delete($Path)
+}
+
 function Ensure-ExysStateDirectory {
     param([string]$Path)
 
     $directory = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-        $acl = New-ExysStateDirectoryAcl $directory
-        [void][IO.Directory]::CreateDirectory($directory, $acl)
+    $attributes = Get-ExysPathAttributes $directory
+    if ($null -eq $attributes) {
+        New-ExysStateDirectory $directory
+        $attributes = Get-ExysPathAttributes $directory
     }
-
-    $attributes = [IO.File]::GetAttributes($directory)
+    if ($null -eq $attributes -or ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+        throw 'The state directory could not be found or is not a directory.'
+    }
     if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw 'The state directory is a reparse point.'
     }
-
-    $acl = Get-Acl -LiteralPath $directory
-    if (-not $acl.AreAccessRulesProtected) {
-        throw 'The state directory inherits permissions and is not protected.'
-    }
-    $adminSid = 'S-1-5-32-544'
-    $systemSid = 'S-1-5-18'
-    $seen = @{}
-    foreach ($rule in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
-        $sid = $rule.IdentityReference.Value
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
-            $sid -notin @($adminSid, $systemSid) -or
-            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
-            throw 'The state directory permissions do not match the required restricted ACL.'
-        }
-        $seen[$sid] = $true
-    }
-    if (-not $seen.ContainsKey($adminSid) -or -not $seen.ContainsKey($systemSid)) {
-        throw 'The state directory is missing a required administrator or SYSTEM access rule.'
-    }
+    Assert-ExysRestrictedAcl -Path $directory -Directory
 }
 
 function Read-ExysState {
     param([string]$Path)
 
     Ensure-ExysStateDirectory $Path
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+    $attributes = Get-ExysPathAttributes $Path
+    if ($null -eq $attributes) {
         return $null
     }
-    $attributes = [IO.File]::GetAttributes($Path)
+    if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+        throw 'A directory exists at the saved-state file path.'
+    }
     if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw 'The state file is a reparse point.'
     }
+    Assert-ExysRestrictedAcl -Path $Path
     $json = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
     $state = ConvertTo-ExysPlainData (ConvertFrom-Json -InputObject $json -ErrorAction Stop)
     if (-not (Test-ExysStateStructure $state)) {
@@ -307,7 +551,21 @@ function Write-ExysState {
         throw 'Refusing to write an invalid state structure.'
     }
     Ensure-ExysStateDirectory $Path
-    $exists = Test-Path -LiteralPath $Path -PathType Leaf
+    $attributes = Get-ExysPathAttributes $Path
+    $exists = $null -ne $attributes
+    if ($exists -and ($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+        throw 'A directory already exists at the saved-state file path.'
+    }
+    if ($exists -and ($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'The saved-state file path is a reparse point.'
+    }
+    if ($exists) {
+        Assert-ExysRestrictedAcl -Path $Path
+        $existingState = Read-ExysState $Path
+        if ($existingState.OwnerSid -ne $State.OwnerSid) {
+            throw 'Refusing to replace state belonging to a different SID.'
+        }
+    }
     if ($CreateNew -and $exists) {
         throw 'A saved state already exists; it will not be overwritten.'
     }
@@ -318,6 +576,9 @@ function Write-ExysState {
     $temporaryPath = Join-Path (Split-Path -Parent $Path) ([IO.Path]::GetRandomFileName())
     $backupPath = Join-Path (Split-Path -Parent $Path) ([IO.Path]::GetRandomFileName())
     $stream = $null
+    $temporaryCreated = $false
+    $backupCreated = $false
+    $preserveBackup = $false
     try {
         $json = ConvertTo-Json -InputObject $State -Depth 12
         $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($json)
@@ -327,28 +588,63 @@ function Write-ExysState {
             [IO.FileAccess]::Write,
             [IO.FileShare]::None
         )
+        $temporaryCreated = $true
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush($true)
         $stream.Dispose()
         $stream = $null
+        Set-ExysStateFileAcl $temporaryPath
+        Assert-ExysRestrictedAcl -Path $temporaryPath
 
         if ($exists) {
-            [IO.File]::Replace($temporaryPath, $Path, $backupPath)
-            [IO.File]::Delete($backupPath)
+            Replace-ExysStateFile -Source $temporaryPath -Destination $Path -Backup $backupPath
+            $backupCreated = $true
+            try {
+                Assert-ExysRestrictedAcl -Path $Path
+            }
+            catch {
+                $aclFailure = $_.Exception.Message
+                try {
+                    Assert-ExysRestrictedAcl -Path $backupPath
+                    Replace-ExysStateFile -Source $backupPath -Destination $Path -Backup $temporaryPath
+                    $backupCreated = $false
+                    $temporaryCreated = $true
+                    Assert-ExysRestrictedAcl -Path $Path
+                }
+                catch {
+                    $preserveBackup = [IO.File]::Exists($backupPath)
+                    throw "The replacement state file has an unsafe ACL and the previous state could not be restored. Recovery data was preserved at '$backupPath'. $($_.Exception.Message)"
+                }
+                throw "The replacement state file had an unsafe ACL; the previous state was restored. $aclFailure"
+            }
+            Delete-ExysStateFile -Path $backupPath
+            $backupCreated = $false
         }
         else {
-            [IO.File]::Move($temporaryPath, $Path)
+            Move-ExysStateFile -Source $temporaryPath -Destination $Path
+            $temporaryCreated = $false
+            Assert-ExysRestrictedAcl -Path $Path
         }
     }
     finally {
         if ($stream) {
             $stream.Dispose()
         }
-        if (Test-Path -LiteralPath $temporaryPath) {
-            Remove-Item -LiteralPath $temporaryPath -ErrorAction SilentlyContinue
+        if ($temporaryCreated -and [IO.File]::Exists($temporaryPath)) {
+            try {
+                Delete-ExysStateFile -Path $temporaryPath
+            }
+            catch {
+                Write-Host "[FALHA] Arquivo temporario de estado nao removido: $temporaryPath. $($_.Exception.Message)"
+            }
         }
-        if (Test-Path -LiteralPath $backupPath) {
-            Remove-Item -LiteralPath $backupPath -ErrorAction SilentlyContinue
+        if ($backupCreated -and [IO.File]::Exists($backupPath) -and -not $preserveBackup) {
+            try {
+                Delete-ExysStateFile -Path $backupPath
+            }
+            catch {
+                Write-Host "[FALHA] Backup atomico de estado nao removido: $backupPath. $($_.Exception.Message)"
+            }
         }
     }
 }
@@ -518,6 +814,7 @@ function Get-ExysSysMainSnapshot {
             Data = $delayedData
         }
         Running = ($service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
+        ServiceStatus = $service.Status.ToString()
     }
 }
 
@@ -655,6 +952,149 @@ function Test-ExysDataEqual {
     return ([string]$Left -ceq [string]$Right)
 }
 
+function ConvertTo-ExysComparableSnapshot {
+    param(
+        [string]$Name,
+        $Snapshot
+    )
+
+    $copy = ConvertTo-ExysPlainData $Snapshot
+    if ($Name -eq 'SysMain' -and -not $copy.Contains('ServiceStatus')) {
+        $copy.ServiceStatus = if ($copy.Running) { 'Running' } else { 'Stopped' }
+    }
+    return $copy
+}
+
+function Test-ExysSettingSnapshotEqual {
+    param(
+        [string]$Name,
+        $Left,
+        $Right
+    )
+
+    if ($Name -eq 'PowerPlan') {
+        return ([string]$Left -ieq [string]$Right)
+    }
+    return (Test-ExysDataEqual `
+        (ConvertTo-ExysComparableSnapshot $Name $Left) `
+        (ConvertTo-ExysComparableSnapshot $Name $Right))
+}
+
+function Get-ExysKnownTransactionStates {
+    param(
+        [string]$Name,
+        [System.Collections.IDictionary]$Entry
+    )
+
+    $known = @()
+    if ($Entry.Contains('Progress')) {
+        $known += @($Entry.Progress)
+    }
+    if ($Entry.Status -eq 'Applied' -and -not $Entry.Contains('Progress')) {
+        $known += ,$Entry.Expected
+    }
+    if ($Entry.Contains('InFlight') -and $null -ne $Entry.InFlight) {
+        $known += ,$Entry.InFlight.After
+    }
+    return ,$known
+}
+
+function Add-ExysProgressSnapshot {
+    param(
+        [string]$Name,
+        [System.Collections.IDictionary]$Entry,
+        $Snapshot
+    )
+
+    if (-not $Entry.Contains('Progress')) {
+        $Entry.Progress = @()
+    }
+    foreach ($known in $Entry.Progress) {
+        if (Test-ExysSettingSnapshotEqual $Name $known $Snapshot) {
+            return
+        }
+    }
+    if ($Name -eq 'PowerPlan') {
+        $Entry.Progress += [string]$Snapshot
+    }
+    else {
+        $Entry.Progress += ,(ConvertTo-ExysPlainData $Snapshot)
+    }
+}
+
+function Begin-ExysStateTransition {
+    param(
+        [string]$Name,
+        [string]$Action,
+        $Before,
+        $After,
+        [System.Collections.IDictionary]$Entry,
+        [System.Collections.IDictionary]$State,
+        [string]$Path
+    )
+
+    $current = Get-ExysSnapshot $Name
+    if (-not (Test-ExysSettingSnapshotEqual $Name $current $Before)) {
+        if ($Name -eq 'SysMain') {
+            throw "$Name changed before the $Action operation (current start=$($current.StartValue), kind=$($current.StartKind), status=$($current.ServiceStatus); expected start=$($Before.StartValue), kind=$($Before.StartKind), status=$($Before.ServiceStatus)); it was left untouched."
+        }
+        throw "$Name changed before the $Action operation; it was left untouched."
+    }
+    $Entry.Status = 'Applying'
+    $Entry.InFlight = @{
+        Action = $Action
+        Before = ConvertTo-ExysPlainData $Before
+        After = ConvertTo-ExysPlainData $After
+    }
+    Write-ExysState -Path $Path -State $State
+}
+
+function Complete-ExysStateTransition {
+    param(
+        [string]$Name,
+        $Expected,
+        [System.Collections.IDictionary]$Entry,
+        [System.Collections.IDictionary]$State,
+        [string]$Path
+    )
+
+    $current = Get-ExysSnapshot $Name
+    if (-not (Test-ExysSettingSnapshotEqual $Name $current $Expected)) {
+        throw "$Name did not reach the expected state; the in-flight operation was preserved."
+    }
+    Add-ExysProgressSnapshot $Name $Entry $current
+    $Entry.InFlight = $null
+    Write-ExysState -Path $Path -State $State
+}
+
+function Wait-ExysServiceStatus {
+    param(
+        [string]$Name,
+        [ValidateSet('Stopped', 'Running', 'Paused')][string]$Expected
+    )
+
+    $timeoutSeconds = 30
+    if ($script:ExysServiceTimeoutSeconds -gt 0) {
+        $timeoutSeconds = [double]$script:ExysServiceTimeoutSeconds
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $pending = @('StartPending', 'StopPending', 'ContinuePending', 'PausePending')
+    do {
+        $service = Get-Service -Name $Name -ErrorAction Stop
+        $status = $service.Status.ToString()
+        if ($status -eq $Expected) {
+            return $service
+        }
+        if ($status -notin $pending) {
+            throw "$Name reached unexpected service state '$status' while waiting for '$Expected'."
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $timeoutSeconds) {
+            throw "Timed out waiting for $Name to reach '$Expected'; its current state is '$status'."
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($true)
+}
+
 function Set-ExysServiceStartType {
     param([int]$StartValue)
 
@@ -707,45 +1147,67 @@ function Set-ExysSetting {
 
     switch ($Name) {
         'SysMain' {
-            $service = Get-Service -Name 'SysMain' -ErrorAction Stop
-            if ($service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+            $current = Get-ExysSysMainSnapshot
+            if (-not (Test-ExysSettingSnapshotEqual 'SysMain' $current $Entry.Original)) {
+                throw 'SysMain changed after the backup was created; it was left untouched.'
+            }
+            if ($current.ServiceStatus -notin @('Running', 'Stopped')) {
+                throw "SysMain is in an intermediate state '$($current.ServiceStatus)'; it was left untouched."
+            }
+            if ($current.ServiceStatus -eq 'Running') {
+                $service = Get-Service -Name 'SysMain' -ErrorAction Stop
                 $activeDependents = @($service.DependentServices | Where-Object {
-                    $_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running
+                    $_.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped
                 })
                 if ($activeDependents.Count -gt 0) {
                     $names = ($activeDependents | ForEach-Object { $_.Name }) -join ', '
                     throw "SysMain has running dependent services ($names); it was not stopped."
                 }
+                $stoppedSnapshot = ConvertTo-ExysPlainData $current
+                $stoppedSnapshot.Running = $false
+                $stoppedSnapshot.ServiceStatus = 'Stopped'
+                Begin-ExysStateTransition -Name $Name -Action 'StopService' -Before $current -After $stoppedSnapshot -Entry $Entry -State $State -Path $Path
                 Stop-Service -Name 'SysMain' -ErrorAction Stop
-                $service = Get-Service -Name 'SysMain' -ErrorAction Stop
-                if ($service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-                    throw 'SysMain did not reach the stopped state.'
-                }
+                [void](Wait-ExysServiceStatus -Name 'SysMain' -Expected 'Stopped')
+                Complete-ExysStateTransition -Name $Name -Expected $stoppedSnapshot -Entry $Entry -State $State -Path $Path
             }
-            Set-ExysServiceStartType 4
             $current = Get-ExysSysMainSnapshot
-            if ($current.StartValue -ne 4 -or $current.Running) {
+            if ([int]$current.StartValue -ne 4) {
+                $disabledSnapshot = ConvertTo-ExysPlainData $current
+                $disabledSnapshot.StartValue = 4
+                Begin-ExysStateTransition -Name $Name -Action 'SetStartType' -Before $current -After $disabledSnapshot -Entry $Entry -State $State -Path $Path
+                Set-ExysServiceStartType 4
+                Complete-ExysStateTransition -Name $Name -Expected $disabledSnapshot -Entry $Entry -State $State -Path $Path
+            }
+            $current = Get-ExysSysMainSnapshot
+            if (-not (Test-ExysSettingSnapshotEqual $Name $current $Entry.Expected)) {
                 throw 'The disabled SysMain state could not be confirmed.'
             }
         }
         'PowerPlan' {
             if ($Entry.CreatedGuid) {
+                $Entry.Status = 'Applying'
+                $Entry.InFlight = @{ Action = 'CreatePlan'; Guid = [string]$Entry.CreatedGuid }
+                Write-ExysState -Path $Path -State $State
                 New-ExysPowerPlan $Entry.CreatedGuid
+                $Entry.CreatedConfirmed = $true
+                $Entry.InFlight = $null
+                Write-ExysState -Path $Path -State $State
             }
+            Begin-ExysStateTransition -Name $Name -Action 'SetActivePlan' -Before $Entry.Original -After $Entry.Expected -Entry $Entry -State $State -Path $Path
             Set-ExysActivePowerPlan $Entry.Expected
+            Complete-ExysStateTransition -Name $Name -Expected $Entry.Expected -Entry $Entry -State $State -Path $Path
         }
         { $_ -in @('CopilotHKCU', 'CopilotHKLM') } {
             $hive = if ($Name -eq 'CopilotHKCU') { 'HKCU' } else { 'HKLM' }
+            Begin-ExysStateTransition -Name $Name -Action 'SetPolicy' -Before $Entry.Original -After $Entry.Expected -Entry $Entry -State $State -Path $Path
             Set-ExysRegistrySnapshot $hive @{
                 KeyExists = $true
                 ValueExists = $true
                 Kind = 'DWord'
                 Data = 1
             }
-            $current = Get-ExysRegistrySnapshot $hive
-            if (-not $current.ValueExists -or $current.Kind -ne 'DWord' -or [int]$current.Data -ne 1) {
-                throw "$hive Copilot policy could not be confirmed."
-            }
+            Complete-ExysStateTransition -Name $Name -Expected $Entry.Expected -Entry $Entry -State $State -Path $Path
         }
     }
 }
@@ -754,104 +1216,178 @@ function Restore-ExysSetting {
     param(
         [string]$Name,
         [System.Collections.IDictionary]$Entry,
-        [switch]$Rollback
+        [System.Collections.IDictionary]$State,
+        [string]$Path
     )
 
     $current = Get-ExysSnapshot $Name
-    if ($Name -eq 'SysMain') {
-        foreach ($field in @('StartValue', 'StartKind', 'DelayedAutoStart', 'Running')) {
-            $matchesOriginal = Test-ExysDataEqual $current[$field] $Entry.Original[$field]
-            $matchesExpected = Test-ExysDataEqual $current[$field] $Entry.Expected[$field]
-            $isRestoreIntermediate = (
-                $field -eq 'StartValue' -and
-                $Entry.Original.Running -and
-                [int]$Entry.Original.StartValue -eq 4 -and
-                [int]$current.StartValue -eq 3
-            )
-            if (-not $Rollback -and -not $matchesOriginal -and -not $matchesExpected -and -not $isRestoreIntermediate) {
-                throw "SysMain $field changed independently; it was left untouched."
-            }
+    if ($Name -eq 'SysMain' -and $current.ServiceStatus -in @('StartPending', 'StopPending', 'ContinuePending', 'PausePending')) {
+        if (-not $Entry.Contains('InFlight') -or $null -eq $Entry.InFlight -or
+            -not $Entry.InFlight.After.Contains('ServiceStatus') -or
+            $Entry.InFlight.After.ServiceStatus -notin @('Running', 'Stopped')) {
+            throw "SysMain is transitioning without a matching ExysClean operation; it was left untouched."
         }
-        if (Test-ExysDataEqual $current $Entry.Original) {
-            return
-        }
+        $current = Wait-ExysServiceStatus -Name 'SysMain' -Expected $Entry.InFlight.After.ServiceStatus
+        $current = Get-ExysSysMainSnapshot
+    }
 
-        if ($Entry.Original.Running -and -not $current.Running) {
-            if (-not (Test-ExysDataEqual $current.DelayedAutoStart $Entry.Original.DelayedAutoStart)) {
-                Set-ExysDelayedStart $Entry.Original.DelayedAutoStart
+    if ($Name -eq 'PowerPlan' -and $Entry.Contains('InFlight') -and
+        $null -ne $Entry.InFlight -and $Entry.InFlight.Action -eq 'CreatePlan') {
+        $plans = (Get-ExysPowerPlanList) -join "`n"
+        if ($plans -match [regex]::Escape([string]$Entry.InFlight.Guid)) {
+            $Entry.CreatedConfirmed = $true
+        }
+        $Entry.InFlight = $null
+        Write-ExysState -Path $Path -State $State
+    }
+    if ($Name -eq 'PowerPlan' -and $Entry.Contains('InFlight') -and
+        $null -ne $Entry.InFlight -and $Entry.InFlight.Action -eq 'DeletePlan') {
+        $Entry.InFlight = $null
+        Write-ExysState -Path $Path -State $State
+    }
+    if ($Name -eq 'PowerPlan' -and $Entry.CreatedGuid) {
+        if (-not $Entry.Contains('CreatedConfirmed') -and $Entry.Status -eq 'Applied') {
+            $Entry.CreatedConfirmed = $true
+        }
+        $plans = (Get-ExysPowerPlanList) -join "`n"
+        if ($plans -match [regex]::Escape([string]$Entry.CreatedGuid) -and
+            -not $Entry.CreatedConfirmed) {
+            throw 'The saved state does not prove that this energy plan was created by the current operation; it was preserved.'
+        }
+    }
+
+    if ($Entry.Contains('InFlight') -and $null -ne $Entry.InFlight) {
+        if (-not $Entry.InFlight.Contains('Before') -or -not $Entry.InFlight.Contains('After')) {
+            throw "$Name contains an unsupported in-flight operation; its backup was preserved."
+        }
+        if (Test-ExysSettingSnapshotEqual $Name $current $Entry.InFlight.After) {
+            Add-ExysProgressSnapshot $Name $Entry $current
+        }
+        elseif (-not (Test-ExysSettingSnapshotEqual $Name $current $Entry.InFlight.Before)) {
+            throw "$Name changed independently during an in-flight operation; it was left untouched."
+        }
+        $Entry.InFlight = $null
+        Write-ExysState -Path $Path -State $State
+        $current = Get-ExysSnapshot $Name
+    }
+
+    $knownStates = Get-ExysKnownTransactionStates $Name $Entry
+    $isKnown = Test-ExysSettingSnapshotEqual $Name $current $Entry.Original
+    foreach ($known in $knownStates) {
+        if (Test-ExysSettingSnapshotEqual $Name $current $known) {
+            $isKnown = $true
+            break
+        }
+    }
+    if (-not $isKnown) {
+        throw "$Name changed independently after the backup was created; it was left untouched."
+    }
+
+    if ($Name -eq 'SysMain') {
+        if (-not (Test-ExysDataEqual $current.DelayedAutoStart $Entry.Original.DelayedAutoStart)) {
+            throw 'SysMain delayed-start data differs from the original and was not changed by ExysClean; it was left untouched.'
+        }
+        if (-not (Test-ExysSettingSnapshotEqual $Name $current $Entry.Original)) {
+            $temporaryStartType = $Entry.Original.Running -and
+                [int]$Entry.Original.StartValue -eq 4 -and
+                $current.ServiceStatus -eq 'Stopped'
+            if ($Entry.Original.Running -and -not $temporaryStartType -and
+                [int]$current.StartValue -ne [int]$Entry.Original.StartValue) {
+                $startupRestored = ConvertTo-ExysPlainData $current
+                $startupRestored.StartValue = [int]$Entry.Original.StartValue
+                $startupRestored.StartKind = [string]$Entry.Original.StartKind
+                Begin-ExysStateTransition -Name $Name -Action 'RestoreStartType' -Before $current -After $startupRestored -Entry $Entry -State $State -Path $Path
+                Set-ExysServiceStartType ([int]$Entry.Original.StartValue)
+                Complete-ExysStateTransition -Name $Name -Expected $startupRestored -Entry $Entry -State $State -Path $Path
+                $current = Get-ExysSysMainSnapshot
             }
-            if ([int]$Entry.Original.StartValue -eq 4) {
-                if ([int]$current.StartValue -ne 3) {
+            if ($Entry.Original.Running -and $current.ServiceStatus -ne 'Running') {
+                if ($current.ServiceStatus -ne 'Stopped') {
+                    throw "SysMain is not stable before restoration ('$($current.ServiceStatus)')."
+                }
+                if ($temporaryStartType) {
+                    $manualStartSnapshot = ConvertTo-ExysPlainData $current
+                    $manualStartSnapshot.StartValue = 3
+                    Begin-ExysStateTransition -Name $Name -Action 'TemporarilyEnableService' -Before $current -After $manualStartSnapshot -Entry $Entry -State $State -Path $Path
                     Set-ExysServiceStartType 3
+                    Complete-ExysStateTransition -Name $Name -Expected $manualStartSnapshot -Entry $Entry -State $State -Path $Path
+                    $current = Get-ExysSysMainSnapshot
                 }
+                $runningSnapshot = ConvertTo-ExysPlainData $current
+                $runningSnapshot.Running = $true
+                $runningSnapshot.ServiceStatus = 'Running'
+                Begin-ExysStateTransition -Name $Name -Action 'RestoreRunningState' -Before $current -After $runningSnapshot -Entry $Entry -State $State -Path $Path
                 Start-Service -Name 'SysMain' -ErrorAction Stop
-                Set-ExysServiceStartType 4
-            }
-            else {
-                if ($current.StartValue -ne $Entry.Original.StartValue) {
+                [void](Wait-ExysServiceStatus -Name 'SysMain' -Expected 'Running')
+                Complete-ExysStateTransition -Name $Name -Expected $runningSnapshot -Entry $Entry -State $State -Path $Path
+                $current = Get-ExysSysMainSnapshot
+                if ($temporaryStartType -and [int]$current.StartValue -ne [int]$Entry.Original.StartValue) {
+                    $startupRestored = ConvertTo-ExysPlainData $current
+                    $startupRestored.StartValue = [int]$Entry.Original.StartValue
+                    $startupRestored.StartKind = [string]$Entry.Original.StartKind
+                    Begin-ExysStateTransition -Name $Name -Action 'RestoreStartType' -Before $current -After $startupRestored -Entry $Entry -State $State -Path $Path
                     Set-ExysServiceStartType ([int]$Entry.Original.StartValue)
+                    Complete-ExysStateTransition -Name $Name -Expected $startupRestored -Entry $Entry -State $State -Path $Path
+                    $current = Get-ExysSysMainSnapshot
                 }
-                Start-Service -Name 'SysMain' -ErrorAction Stop
             }
-        }
-        elseif (-not $Entry.Original.Running -and $current.Running) {
-            Stop-Service -Name 'SysMain' -ErrorAction Stop
-            if ($current.StartValue -ne $Entry.Original.StartValue) {
+            elseif (-not $Entry.Original.Running -and $current.ServiceStatus -ne 'Stopped') {
+                if ($current.ServiceStatus -ne 'Running') {
+                    throw "SysMain is not stable before restoration ('$($current.ServiceStatus)')."
+                }
+                $stoppedSnapshot = ConvertTo-ExysPlainData $current
+                $stoppedSnapshot.Running = $false
+                $stoppedSnapshot.ServiceStatus = 'Stopped'
+                Begin-ExysStateTransition -Name $Name -Action 'RestoreStoppedState' -Before $current -After $stoppedSnapshot -Entry $Entry -State $State -Path $Path
+                Stop-Service -Name 'SysMain' -ErrorAction Stop
+                [void](Wait-ExysServiceStatus -Name 'SysMain' -Expected 'Stopped')
+                Complete-ExysStateTransition -Name $Name -Expected $stoppedSnapshot -Entry $Entry -State $State -Path $Path
+                $current = Get-ExysSysMainSnapshot
+            }
+            if ([int]$current.StartValue -ne [int]$Entry.Original.StartValue) {
+                $startupRestored = ConvertTo-ExysPlainData $current
+                $startupRestored.StartValue = [int]$Entry.Original.StartValue
+                $startupRestored.StartKind = [string]$Entry.Original.StartKind
+                Begin-ExysStateTransition -Name $Name -Action 'RestoreStartType' -Before $current -After $startupRestored -Entry $Entry -State $State -Path $Path
                 Set-ExysServiceStartType ([int]$Entry.Original.StartValue)
-            }
-            if (-not (Test-ExysDataEqual $current.DelayedAutoStart $Entry.Original.DelayedAutoStart)) {
-                Set-ExysDelayedStart $Entry.Original.DelayedAutoStart
+                Complete-ExysStateTransition -Name $Name -Expected $startupRestored -Entry $Entry -State $State -Path $Path
             }
         }
-        else {
-            if ($current.StartValue -ne $Entry.Original.StartValue) {
-                Set-ExysServiceStartType ([int]$Entry.Original.StartValue)
-            }
-            if (-not (Test-ExysDataEqual $current.DelayedAutoStart $Entry.Original.DelayedAutoStart)) {
-                Set-ExysDelayedStart $Entry.Original.DelayedAutoStart
-            }
-        }
-        if (-not (Test-ExysDataEqual (Get-ExysSysMainSnapshot) $Entry.Original)) {
+        if (-not (Test-ExysSettingSnapshotEqual $Name (Get-ExysSysMainSnapshot) $Entry.Original)) {
             throw 'The original SysMain configuration was not confirmed after restoration.'
         }
         return
     }
 
     if ($Name -eq 'PowerPlan') {
-        if ($current -ne $Entry.Original -and -not $Rollback -and $current -ne $Entry.Expected) {
-            throw 'The active energy plan changed independently; it was left untouched.'
-        }
-        if ($Entry.Original -and $current -ne $Entry.Original) {
+        if (-not (Test-ExysSettingSnapshotEqual $Name $current $Entry.Original)) {
+            Begin-ExysStateTransition -Name $Name -Action 'RestoreActivePlan' -Before $current -After $Entry.Original -Entry $Entry -State $State -Path $Path
             Set-ExysActivePowerPlan $Entry.Original
+            Complete-ExysStateTransition -Name $Name -Expected $Entry.Original -Entry $Entry -State $State -Path $Path
         }
-        if ($Entry.CreatedGuid) {
+        if ($Entry.CreatedGuid -and $Entry.CreatedConfirmed) {
             $nowActive = Get-ExysActivePowerPlan
             if ($nowActive -eq $Entry.CreatedGuid) {
                 throw 'The ExysClean-created plan is still active and will not be deleted.'
             }
             $plans = (Get-ExysPowerPlanList) -join "`n"
             if ($plans -match [regex]::Escape($Entry.CreatedGuid)) {
+                $Entry.Status = 'Applying'
+                $Entry.InFlight = @{ Action = 'DeletePlan'; Guid = [string]$Entry.CreatedGuid }
+                Write-ExysState -Path $Path -State $State
                 Remove-ExysCreatedPowerPlan $Entry.CreatedGuid
             }
+            $Entry.InFlight = $null
+            Write-ExysState -Path $Path -State $State
         }
         return
     }
 
-    if (Test-ExysDataEqual $current $Entry.Original) {
-        return
-    }
-    if (-not $Rollback -and -not (Test-ExysDataEqual $current $Entry.Expected)) {
-        throw 'The setting changed independently after ExysClean applied it; it was left untouched.'
-    }
-
-    switch ($Name) {
-        { $_ -in @('CopilotHKCU', 'CopilotHKLM') } {
-            $hive = if ($Name -eq 'CopilotHKCU') { 'HKCU' } else { 'HKLM' }
-            Set-ExysRegistrySnapshot $hive $Entry.Original
-            if (-not (Test-ExysDataEqual (Get-ExysRegistrySnapshot $hive) $Entry.Original)) {
-                throw "The original $hive Copilot policy was not confirmed."
-            }
-        }
+    if (-not (Test-ExysSettingSnapshotEqual $Name $current $Entry.Original)) {
+        $hive = if ($Name -eq 'CopilotHKCU') { 'HKCU' } else { 'HKLM' }
+        Begin-ExysStateTransition -Name $Name -Action 'RestorePolicy' -Before $current -After $Entry.Original -Entry $Entry -State $State -Path $Path
+        Set-ExysRegistrySnapshot $hive $Entry.Original
+        Complete-ExysStateTransition -Name $Name -Expected $Entry.Original -Entry $Entry -State $State -Path $Path
     }
 }
 
@@ -871,14 +1407,29 @@ function Get-ExysNewEntry {
 
     switch ($Name) {
         'SysMain' {
+            $service = Get-Service -Name 'SysMain' -ErrorAction Stop
+            $serviceStatus = $service.Status.ToString()
+            if ($serviceStatus -in @('StartPending', 'ContinuePending', 'StopPending', 'PausePending')) {
+                $stableStatus = if ($serviceStatus -in @('StartPending', 'ContinuePending')) {
+                    'Running'
+                }
+                elseif ($serviceStatus -eq 'PausePending') {
+                    'Paused'
+                }
+                else {
+                    'Stopped'
+                }
+                [void](Wait-ExysServiceStatus -Name 'SysMain' -Expected $stableStatus)
+            }
             $original = Get-ExysSysMainSnapshot
             $expected = @{
                 StartValue = 4
                 StartKind = $original.StartKind
                 DelayedAutoStart = $original.DelayedAutoStart
                 Running = $false
+                ServiceStatus = 'Stopped'
             }
-            return @{ Original = $original; Expected = $expected; Status = 'Pending' }
+            return @{ Original = $original; Expected = $expected; Status = 'Pending'; Progress = @(); InFlight = $null }
         }
         'PowerPlan' {
             $original = Get-ExysActivePowerPlan
@@ -887,7 +1438,10 @@ function Get-ExysNewEntry {
                 Original = $original
                 Expected = $target.Guid
                 CreatedGuid = $target.CreatedGuid
+                CreatedConfirmed = $false
                 Status = 'Pending'
+                Progress = @()
+                InFlight = $null
             }
         }
         'CopilotHKCU' {
@@ -895,6 +1449,8 @@ function Get-ExysNewEntry {
                 Original = (Get-ExysRegistrySnapshot 'HKCU')
                 Expected = @{ KeyExists = $true; ValueExists = $true; Kind = 'DWord'; Data = 1 }
                 Status = 'Pending'
+                Progress = @()
+                InFlight = $null
             }
         }
         'CopilotHKLM' {
@@ -902,6 +1458,8 @@ function Get-ExysNewEntry {
                 Original = (Get-ExysRegistrySnapshot 'HKLM')
                 Expected = @{ KeyExists = $true; ValueExists = $true; Kind = 'DWord'; Data = 1 }
                 Status = 'Pending'
+                Progress = @()
+                InFlight = $null
             }
         }
         default { throw "Unknown setting: $Name" }
@@ -954,12 +1512,9 @@ function Invoke-ExysApply {
         foreach ($name in $selected) {
             $entry = $state.Items[$name]
             Set-ExysSetting -Name $name -Entry $entry -State $state -Path $path
-            if ($name -eq 'PowerPlan') {
-                $activePlan = Get-ExysActivePowerPlan
-                $entry.Expected = $activePlan
-            }
-            else {
-                $entry.Expected = Get-ExysSnapshot $name
+            $current = Get-ExysSnapshot $name
+            if (-not (Test-ExysSettingSnapshotEqual $name $current $entry.Expected)) {
+                throw "$name did not match its planned state after application."
             }
             $entry.Status = 'Applied'
             Write-ExysState -Path $path -State $state
@@ -971,28 +1526,36 @@ function Invoke-ExysApply {
         $reason = $_.Exception.Message
         Write-Host "[FALHA] A aplicacao foi interrompida: $reason"
         $rollbackFailed = $false
+        try {
+            $state = Read-ExysState $path
+            if (-not $state) {
+                throw 'The saved state disappeared before rollback.'
+            }
+        }
+        catch {
+            Write-Host "[FALHA] O estado da operacao nao pode ser relido; o backup foi preservado para recuperacao. $($_.Exception.Message)"
+            return 4
+        }
         foreach ($name in @($selected)[($selected.Count - 1)..0]) {
             if (-not $state.Items.ContainsKey($name)) {
                 continue
             }
             $entry = $state.Items[$name]
             try {
-                $current = Get-ExysSnapshot $name
-                if ($name -eq 'PowerPlan') {
-                    $entry.Expected = [string]$current
-                }
-                else {
-                    $entry.Expected = $current
-                }
-                $entry.Status = 'Partial'
-                Write-ExysState -Path $path -State $state
-                Restore-ExysSetting -Name $name -Entry $entry -Rollback
+                Restore-ExysSetting -Name $name -Entry $entry -State $state -Path $path
                 $state.Items.Remove($name)
                 Write-ExysState -Path $path -State $state
                 Write-Host "[OK] Rollback de $name confirmado."
             }
             catch {
                 $rollbackFailed = $true
+                $entry.Status = 'Partial'
+                try {
+                    Write-ExysState -Path $path -State $state
+                }
+                catch {
+                    Write-Host "[FALHA] O progresso de rollback de $name nao pode ser salvo; o estado anterior permanece. $($_.Exception.Message)"
+                }
                 Write-Host "[PARCIAL] Rollback de $name falhou; o backup foi preservado. $($_.Exception.Message)"
             }
         }
@@ -1003,14 +1566,6 @@ function Invoke-ExysApply {
             catch {
                 $rollbackFailed = $true
                 Write-Host '[FALHA] Nao foi possivel remover um backup sem alteracoes.'
-            }
-        }
-        elseif ($rollbackFailed) {
-            try {
-                Write-ExysState -Path $path -State $state
-            }
-            catch {
-                Write-Host '[FALHA] O estado de rollback nao pode ser atualizado; o backup anterior permanece.'
             }
         }
         if ($rollbackFailed) {
@@ -1031,7 +1586,7 @@ function Invoke-ExysRestore {
     }
     if (-not $state) {
         Write-Host '[IGNORADO] Nenhum backup de configuracoes foi encontrado.'
-        return 4
+        return 2
     }
     if ($state.OwnerSid -ne (Get-ExysCurrentSid)) {
         Write-Host '[FALHA] O backup pertence a outra conta do Windows; nenhuma configuracao foi restaurada.'
@@ -1041,7 +1596,7 @@ function Invoke-ExysRestore {
     $partial = $false
     foreach ($name in @($state.Items.Keys)) {
         try {
-            Restore-ExysSetting -Name $name -Entry $state.Items[$name]
+            Restore-ExysSetting -Name $name -Entry $state.Items[$name] -State $state -Path $path
         }
         catch {
             $partial = $true
@@ -1092,7 +1647,7 @@ function Invoke-ExysDescribeState {
     }
     if (-not $state) {
         Write-Host '[IGNORADO] Nenhum backup de configuracoes foi encontrado.'
-        return 4
+        return 2
     }
     if ($state.OwnerSid -ne (Get-ExysCurrentSid)) {
         Write-Host '[FALHA] O backup pertence a outra conta do Windows.'
@@ -1208,11 +1763,37 @@ function Invoke-ExysClearUpdateCache {
         return 2
     }
 
-    $targetNames = @($services | ForEach-Object { $_.Name })
+    $initialStates = @{}
+    try {
+        for ($index = 0; $index -lt $services.Count; $index++) {
+            $service = $services[$index]
+            $status = $service.Status.ToString()
+            if ($status -in @('StartPending', 'ContinuePending', 'StopPending', 'PausePending')) {
+                $expected = if ($status -in @('StartPending', 'ContinuePending')) {
+                    'Running'
+                }
+                elseif ($status -eq 'PausePending') {
+                    'Paused'
+                }
+                else {
+                    'Stopped'
+                }
+                $service = Wait-ExysServiceStatus -Name $service.Name -Expected $expected
+                $services[$index] = $service
+                $status = $service.Status.ToString()
+            }
+            $initialStates[$service.Name] = $status
+        }
+    }
+    catch {
+        Write-Host "[FALHA] O estado inicial de um servico do Windows Update nao foi confirmado; o cache nao foi alterado. $($_.Exception.Message)"
+        return 2
+    }
+
     $unsafeDependents = @()
     foreach ($service in $services) {
         $active = @($service.DependentServices | Where-Object {
-            $_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running
+            $_.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped
         })
         foreach ($dependent in $active) {
             $unsafeDependents += $dependent.Name
@@ -1224,29 +1805,18 @@ function Invoke-ExysClearUpdateCache {
         return 3
     }
 
-    $initialStates = @{}
-    foreach ($service in $services) {
-        $initialStates[$service.Name] = ($service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
-    }
-    $stopped = @()
+    $stopAttempted = @()
     $operationFailed = $false
     foreach ($name in $serviceNames) {
-        if (-not $initialStates.ContainsKey($name) -or -not $initialStates[$name]) {
+        if (-not $initialStates.ContainsKey($name) -or $initialStates[$name] -ne 'Running') {
             continue
         }
         try {
+            $stopAttempted += $name
             Stop-Service -Name $name -ErrorAction Stop
-            $current = Get-Service -Name $name -ErrorAction Stop
-            if ($current.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-                throw 'The service did not reach the stopped state.'
-            }
-            $stopped += $name
+            [void](Wait-ExysServiceStatus -Name $name -Expected 'Stopped')
         }
         catch {
-            $current = Get-Service -Name $name -ErrorAction SilentlyContinue
-            if ($current -and $current.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-                $stopped += $name
-            }
             $operationFailed = $true
             Write-Host "[FALHA] $name nao foi interrompido com seguranca. $($_.Exception.Message)"
             break
@@ -1288,16 +1858,37 @@ function Invoke-ExysClearUpdateCache {
     }
 
     $restoreFailed = $false
-    if ($stopped.Count -gt 0) {
-        foreach ($name in @($stopped)[($stopped.Count - 1)..0]) {
-            if (-not $initialStates[$name]) {
-                continue
-            }
+    if ($stopAttempted.Count -gt 0) {
+        foreach ($name in @($stopAttempted)[($stopAttempted.Count - 1)..0]) {
             try {
-                Start-Service -Name $name -ErrorAction Stop
                 $current = Get-Service -Name $name -ErrorAction Stop
-                if ($current.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-                    throw 'The service did not return to the running state.'
+                $status = $current.Status.ToString()
+                if ($status -in @('StartPending', 'ContinuePending')) {
+                    [void](Wait-ExysServiceStatus -Name $name -Expected 'Running')
+                }
+                elseif ($status -eq 'StopPending') {
+                    try {
+                        [void](Wait-ExysServiceStatus -Name $name -Expected 'Stopped')
+                    }
+                    catch {
+                        $operationFailed = $true
+                        Write-Host "[FALHA] A transicao de parada de $name excedeu o tempo; sera tentada a restauracao do estado ativo. $($_.Exception.Message)"
+                    }
+                    $current = Get-Service -Name $name -ErrorAction Stop
+                    if ($current.Status.ToString() -ne 'Running') {
+                        if ($current.Status.ToString() -notin @('Stopped', 'StopPending')) {
+                            throw "The service is in unexpected state '$($current.Status)'."
+                        }
+                        Start-Service -Name $name -ErrorAction Stop
+                    }
+                    [void](Wait-ExysServiceStatus -Name $name -Expected 'Running')
+                }
+                elseif ($status -eq 'Stopped') {
+                    Start-Service -Name $name -ErrorAction Stop
+                    [void](Wait-ExysServiceStatus -Name $name -Expected 'Running')
+                }
+                elseif ($status -ne 'Running') {
+                    throw "The service is in unexpected state '$status'."
                 }
                 Write-Host "[OK] Estado ativo de $name restaurado."
             }

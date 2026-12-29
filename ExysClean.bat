@@ -295,6 +295,10 @@ echo.
 echo [AVISO] O ExysClean tentara restaurar somente configuracoes registradas e sem alteracoes independentes.
 call :executar_helper -Action Describe
 set "RESULTADO_HELPER=%errorlevel%"
+if "%RESULTADO_HELPER%"=="2" (
+    pause
+    goto menu
+)
 if not "%RESULTADO_HELPER%"=="0" (
     call :registrar_resultado %RESULTADO_HELPER%
     pause
@@ -308,7 +312,7 @@ if errorlevel 2 (
 if errorlevel 1 (
     call :executar_helper -Action Restore
     set "RESULTADO_HELPER=%errorlevel%"
-    call :registrar_resultado %RESULTADO_HELPER%
+    if not "%RESULTADO_HELPER%"=="2" call :registrar_resultado %RESULTADO_HELPER%
 )
 pause
 goto menu

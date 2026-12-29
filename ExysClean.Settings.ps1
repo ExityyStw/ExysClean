@@ -2,7 +2,12 @@
     [string]$Action,
     [switch]$SysMain,
     [switch]$PowerPlan,
-    [switch]$Copilot
+    [switch]$Copilot,
+    [string]$Drive,
+    [switch]$ScheduleOnReboot,
+    [ValidateSet('0', '2', '3', '4')][string]$BeforeResult,
+    [ValidateSet('0', '2', '3', '4')][string]$AfterResult,
+    [ValidateSet('User', 'Windows')][string]$TempScope
 )
 
 Set-StrictMode -Version 2
@@ -21,8 +26,413 @@ function Get-ExysStatePath {
     return (Join-Path (Join-Path $env:ProgramData 'ExysClean') 'settings-state.json')
 }
 
+function Get-ExysRebootPendingSnapshot {
+    $hive = [Microsoft.Win32.RegistryHive]::LocalMachine
+    $view = if ([Environment]::Is64BitOperatingSystem) {
+        [Microsoft.Win32.RegistryView]::Registry64
+    }
+    else {
+        [Microsoft.Win32.RegistryView]::Default
+    }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view)
+    try {
+        $cbs = $base.OpenSubKey(
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+            $false
+        )
+        $update = $base.OpenSubKey(
+            'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired',
+            $false
+        )
+        $session = $base.OpenSubKey(
+            'SYSTEM\CurrentControlSet\Control\Session Manager',
+            $false
+        )
+        try {
+            $markers = @{
+                ComponentServicing = ($null -ne $cbs)
+                WindowsUpdate = ($null -ne $update)
+                PendingFileRename = $false
+            }
+            if ($null -ne $session -and
+                $session.GetValueNames() -contains 'PendingFileRenameOperations') {
+                $pendingRenames = $session.GetValue(
+                    'PendingFileRenameOperations',
+                    $null,
+                    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+                )
+                $markers.PendingFileRename = Test-ExysPendingFileRenameValue $pendingRenames
+            }
+            $volumeDirty = if ($env:SystemDrive) {
+                Get-ExysVolumeDirtyState $env:SystemDrive
+            }
+            else {
+                $null
+            }
+            $markers.VolumeDirty = $volumeDirty
+            $registryPending = [bool]($markers.ComponentServicing -or
+                $markers.WindowsUpdate -or $markers.PendingFileRename)
+            return @{
+                Markers = $markers
+                Any = [bool]($registryPending -or $volumeDirty -eq $true)
+                Complete = ($null -ne $volumeDirty)
+            }
+        }
+        finally {
+            if ($cbs) { $cbs.Dispose() }
+            if ($update) { $update.Dispose() }
+            if ($session) { $session.Dispose() }
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+}
+
+function Test-ExysPendingFileRenameValue {
+    param([AllowNull()]$Value)
+
+    if ($null -eq $Value) {
+        return $false
+    }
+    if ($Value -is [Array]) {
+        foreach ($entry in $Value) {
+            if ($entry -isnot [string] -or $entry.Length -gt 0) {
+                return $true
+            }
+        }
+        return $false
+    }
+    if ($Value -is [string]) {
+        return ($Value.Length -gt 0)
+    }
+    return $true
+}
+
+function Invoke-ExysClassifyRebootPending {
+    param(
+        [ValidateSet('0', '2', '3', '4')][string]$BeforeResult,
+        [ValidateSet('0', '2', '3', '4')][string]$AfterResult
+    )
+
+    $pending = $false
+    if ($BeforeResult -eq '3') {
+        Write-Host '[AVISO] O Windows ja indicava reinicializacao pendente antes da manutencao.'
+        $pending = $true
+    }
+    elseif ($BeforeResult -ne '0') {
+        Write-Host '[AVISO] Nao foi possivel consultar os indicadores antes da manutencao; a origem de eventual pendencia e desconhecida.'
+        $pending = $true
+    }
+
+    if ($BeforeResult -eq '0' -and $AfterResult -eq '3') {
+        Write-Host '[AVISO] O Windows indica reinicializacao pendente apos a manutencao; a origem nao foi identificada.'
+        $pending = $true
+    }
+    elseif ($AfterResult -notin @('0', '3')) {
+        Write-Host '[AVISO] Nao foi possivel consultar os indicadores depois da manutencao; a origem de eventual pendencia e desconhecida.'
+        $pending = $true
+    }
+    if ($pending) {
+        return 3
+    }
+    return 0
+}
+
+function Invoke-ExysCheckRebootPending {
+    try {
+        $snapshot = Get-ExysRebootPendingSnapshot
+    }
+    catch {
+        Write-Host "[AVISO] Nao foi possivel consultar os indicadores de reinicializacao pendente. $($_.Exception.Message)"
+        return 4
+    }
+    if (-not $snapshot.Complete) {
+        Write-Host '[AVISO] Nao foi possivel consultar todas as fontes de reinicializacao pendente.'
+        return 4
+    }
+    if ($snapshot.Any) {
+        return 3
+    }
+    return 0
+}
+
 function Get-ExysCurrentSid {
     return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Get-ExysVolumeDirtyState {
+    param([string]$Drive)
+
+    $fsutil = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+    if (-not (Test-Path -LiteralPath $fsutil -PathType Leaf)) {
+        return $null
+    }
+    $output = & $fsutil dirty query $Drive 2>&1
+    $code = $LASTEXITCODE
+    return (ConvertFrom-ExysVolumeDirtyOutput -Output $output -ExitCode $code)
+}
+
+function ConvertFrom-ExysVolumeDirtyOutput {
+    param(
+        [string[]]$Output,
+        [int]$ExitCode
+    )
+
+    if ($ExitCode -ne 0) {
+        return $null
+    }
+    $text = ($output -join "`n").Normalize([Text.NormalizationForm]::FormD)
+    $text = [regex]::Replace($text, '\p{Mn}', '').ToLowerInvariant()
+    if ($text -match '\bnot\s+dirty\b|\bnao\s+esta\s+sujo\b') {
+        return $false
+    }
+    if ($text -match '\bis\s+dirty\b|\best[a]\s+sujo\b') {
+        return $true
+    }
+    return $null
+}
+
+function Get-ExysChkdskPromptDecision {
+    param(
+        [string]$Line,
+        [string]$PromptText,
+        [switch]$ScheduleOnReboot
+    )
+
+    $choiceMatch = [regex]::Match($Line, '(?i)[\(\[]\s*([a-z])\s*/\s*([a-z])\s*[\)\]]')
+    if (-not $choiceMatch.Success) {
+        return @{ HasChoice = $false; Answer = ''; Response = ''; UnsupportedPrompt = $false }
+    }
+    $normalizedPrompt = $PromptText.Normalize([Text.NormalizationForm]::FormD)
+    $normalizedPrompt = [regex]::Replace($normalizedPrompt, '\p{Mn}', '').ToLowerInvariant()
+    $scheduleQuestion = $normalizedPrompt -match 'schedule|agend|next time|next restart|reinici|proxima vez|volume.*(in use|used|utilizad|process)'
+    if (-not $scheduleQuestion) {
+        return @{
+            HasChoice = $true
+            Answer = $choiceMatch.Groups[2].Value
+            Response = ''
+            UnsupportedPrompt = $true
+        }
+    }
+    if ($ScheduleOnReboot) {
+        return @{
+            HasChoice = $true
+            Answer = $choiceMatch.Groups[1].Value
+            Response = 'Yes'
+            UnsupportedPrompt = $false
+        }
+    }
+    return @{
+        HasChoice = $true
+        Answer = $choiceMatch.Groups[2].Value
+        Response = 'No'
+        UnsupportedPrompt = $false
+    }
+}
+
+function Invoke-ExysChkdskProcess {
+    param(
+        [string]$Drive,
+        [switch]$ScheduleOnReboot
+    )
+
+    $executable = Join-Path $env:SystemRoot 'System32\chkdsk.exe'
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        return @{ Started = $false; Error = 'chkdsk.exe was not found.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+    }
+
+    $process = New-Object Diagnostics.Process
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $executable
+    $startInfo.Arguments = ('"{0}" /f' -f $Drive)
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $false
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process.StartInfo = $startInfo
+
+    $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+    $sharedQueue = $queue
+    $outputAction = {
+        param($sender, $eventArgs)
+        if ($null -ne $eventArgs.Data) {
+            [void]$sharedQueue.Enqueue([string]$eventArgs.Data)
+        }
+    }.GetNewClosure()
+    $outputHandler = [Diagnostics.DataReceivedEventHandler]$outputAction
+    $process.add_OutputDataReceived($outputHandler)
+    $process.add_ErrorDataReceived($outputHandler)
+
+    try {
+        if (-not $process.Start()) {
+            return @{ Started = $false; Error = 'chkdsk.exe could not be started.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+        }
+        $process.BeginOutputReadLine()
+        $process.BeginErrorReadLine()
+        $output = New-Object 'System.Collections.Generic.List[string]'
+        $promptText = ''
+        $response = ''
+        $unsupportedPrompt = $false
+        $line = $null
+        do {
+            while ($queue.TryDequeue([ref]$line)) {
+                [void]$output.Add($line)
+                Write-Host $line
+                $promptText = ($promptText + "`n" + $line)
+                $decision = Get-ExysChkdskPromptDecision -Line $line -PromptText $promptText -ScheduleOnReboot:$ScheduleOnReboot
+                if (-not $response -and $decision.HasChoice) {
+                    $response = $decision.Response
+                    $unsupportedPrompt = $unsupportedPrompt -or $decision.UnsupportedPrompt
+                    $process.StandardInput.WriteLine($decision.Answer)
+                    $process.StandardInput.Flush()
+                }
+                $line = $null
+            }
+            if (-not $process.HasExited) {
+                [void]$process.WaitForExit(100)
+            }
+        } while (-not $process.HasExited -or -not $queue.IsEmpty)
+        $process.WaitForExit()
+        while ($queue.TryDequeue([ref]$line)) {
+            [void]$output.Add($line)
+            Write-Host $line
+            $line = $null
+        }
+        return @{
+            Started = $true
+            Error = ''
+            ExitCode = $process.ExitCode
+            Output = @($output.ToArray())
+            Response = $response
+            UnsupportedPrompt = $unsupportedPrompt
+        }
+    }
+    catch {
+        if ($process -and -not $process.HasExited) {
+            try {
+                $process.StandardInput.Close()
+                [void]$process.WaitForExit(5000)
+            }
+            catch {
+                Write-Warning "CHKDSK process cleanup after an error was incomplete: $($_.Exception.Message)"
+            }
+        }
+        return @{ Started = $false; Error = $_.Exception.Message; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+function Get-ExysChkdskOutcome {
+    param(
+        [System.Collections.IDictionary]$ProcessResult,
+        [AllowNull()][Nullable[bool]]$DirtyBefore,
+        [AllowNull()][Nullable[bool]]$DirtyAfter
+    )
+
+    if (-not $ProcessResult.Started) {
+        return @{ State = 'Failed'; ExitCode = 2; Detail = [string]$ProcessResult.Error }
+    }
+    $text = (@($ProcessResult.Output) -join "`n").Normalize([Text.NormalizationForm]::FormD)
+    $text = [regex]::Replace($text, '\p{Mn}', '').ToLowerInvariant()
+    $scheduleConfirmed = $text -match 'this volume will be checked the next time the system restarts|este volume sera verificado da proxima vez em que o sistema for reiniciado'
+
+    if ($ProcessResult.Response -eq 'No') {
+        if ($scheduleConfirmed) {
+            return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'CHKDSK reported a schedule after the user declined it.' }
+        }
+        if ($null -eq $ProcessResult.ExitCode) {
+            return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'The CHKDSK exit status could not confirm the cancellation outcome.' }
+        }
+        if ($ProcessResult.ExitCode -in @(0, 1, 2, 3)) {
+            return @{ State = 'Cancelled'; ExitCode = 0; Detail = '' }
+        }
+        return @{ State = 'Failed'; ExitCode = 2; Detail = "CHKDSK returned exit code $($ProcessResult.ExitCode) after cancellation." }
+    }
+    if ($ProcessResult.UnsupportedPrompt) {
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'An unsupported interactive CHKDSK prompt was answered conservatively.' }
+    }
+    if ($scheduleConfirmed) {
+        if ($ProcessResult.Response -ne 'Yes') {
+            return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'CHKDSK printed a scheduling message without a confirmed affirmative response.' }
+        }
+        if ($null -eq $DirtyBefore -or $null -eq $DirtyAfter) {
+            return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'The volume scheduling state could not be verified.' }
+        }
+        if ($DirtyBefore) {
+            return @{ State = 'PreexistingVolumeState'; ExitCode = 3; Detail = '' }
+        }
+        if ($DirtyAfter) {
+            return @{ State = 'Scheduled'; ExitCode = 3; Detail = '' }
+        }
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'CHKDSK reported scheduling, but the volume state did not confirm it.' }
+    }
+    if ($ProcessResult.Response -eq 'Yes') {
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'The user accepted scheduling, but CHKDSK did not confirm a schedule.' }
+    }
+    if ($ProcessResult.ExitCode -in @(0, 1, 2)) {
+        return @{ State = 'Completed'; ExitCode = 0; Detail = '' }
+    }
+    if ($ProcessResult.ExitCode -eq 3 -and $null -ne $DirtyBefore -and
+        $null -ne $DirtyAfter -and -not $DirtyBefore -and $DirtyAfter) {
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'The volume became dirty, but CHKDSK did not confirm a schedule.' }
+    }
+    if ($null -eq $ProcessResult.ExitCode) {
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = 'The CHKDSK exit status did not prove completion or scheduling.' }
+    }
+    return @{ State = 'Failed'; ExitCode = 2; Detail = "CHKDSK returned exit code $($ProcessResult.ExitCode)." }
+}
+
+function Invoke-ExysChkdsk {
+    param(
+        [string]$Drive,
+        [switch]$ScheduleOnReboot
+    )
+
+    if ($Drive -notmatch '^[A-Za-z]:$') {
+        Write-Host '[FALHA] A unidade informada para CHKDSK e invalida.'
+        return 2
+    }
+    $dirtyBefore = Get-ExysVolumeDirtyState $Drive
+    $processResult = Invoke-ExysChkdskProcess -Drive $Drive -ScheduleOnReboot:$ScheduleOnReboot
+    $dirtyAfter = Get-ExysVolumeDirtyState $Drive
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $processResult -DirtyBefore $dirtyBefore -DirtyAfter $dirtyAfter
+    switch ($outcome.State) {
+        'Completed' {
+            if ($processResult.ExitCode -eq 1) {
+                Write-Host '[AVISO] CHKDSK concluiu e corrigiu erros no sistema de arquivos.'
+            }
+            else {
+                Write-Host '[OK] CHKDSK concluiu a verificacao da unidade.'
+            }
+        }
+        'Scheduled' {
+            Write-Host "[AGENDADO] O Windows aceitou agendar a verificacao da unidade $Drive para a proxima inicializacao."
+            Write-Host '[AVISO] O CHKDSK ainda nao foi executado. Reinicie o computador quando for conveniente para concluir a verificacao.'
+        }
+        'PreexistingVolumeState' {
+            Write-Host '[AVISO] A unidade ja estava marcada como suja antes desta operacao; nao e possivel atribuir o agendamento ao CHKDSK atual.'
+        }
+        'Cancelled' {
+            Write-Host '[CANCELADO] O agendamento da verificacao foi recusado; o CHKDSK nao verificou esse volume.'
+        }
+        'Indeterminate' {
+            Write-Host '[AVISO] Nao foi possivel confirmar a conclusao ou o agendamento do CHKDSK.'
+            if ($outcome.Detail) {
+                Write-Host "[DETALHE] $($outcome.Detail)"
+            }
+        }
+        default {
+            Write-Host '[FALHA] O CHKDSK nao conseguiu concluir a verificacao ou confirmar um agendamento.'
+            if ($outcome.Detail) {
+                Write-Host "[DETALHE] $($outcome.Detail)"
+            }
+        }
+    }
+    return [int]$outcome.ExitCode
 }
 
 function ConvertTo-ExysPlainData {
@@ -1660,6 +2070,314 @@ function Invoke-ExysDescribeState {
     return 0
 }
 
+function Get-ExysTempPathAttributes {
+    param([string]$Path)
+
+    return [IO.File]::GetAttributes($Path)
+}
+
+function Get-ExysTempPathEntries {
+    param([string]$Path)
+
+    return [IO.Directory]::GetFileSystemEntries($Path)
+}
+
+function Remove-ExysTempFileEntry {
+    param([string]$Path)
+
+    [IO.File]::Delete($Path)
+}
+
+function Remove-ExysTempDirectoryEntry {
+    param([string]$Path)
+
+    [IO.Directory]::Delete($Path, $false)
+}
+
+function Get-ExysTempFailureCategory {
+    param([Exception]$Exception)
+
+    $current = $Exception
+    while ($current) {
+        if ($current -is [UnauthorizedAccessException] -or $current -is [Security.SecurityException]) {
+            return 'AccessDenied'
+        }
+        if ($current -is [IO.FileNotFoundException] -or $current -is [IO.DirectoryNotFoundException]) {
+            return 'Disappeared'
+        }
+        $nativeCode = $current.HResult -band 0xffff
+        if ($nativeCode -in @(2, 3)) {
+            return 'Disappeared'
+        }
+        if ($nativeCode -in @(32, 33)) {
+            return 'InUse'
+        }
+        if ($current.InnerException -eq $current) {
+            break
+        }
+        $current = $current.InnerException
+    }
+    return 'Other'
+}
+
+function Assert-ExysTempPath {
+    param(
+        [string]$Path,
+        [string]$ExpectedPath
+    )
+
+    if (-not $Path -or -not $ExpectedPath) {
+        throw 'A temporary-directory path is missing.'
+    }
+    $fullPath = Get-ExysCanonicalTempPath $Path
+    $expectedFullPath = Get-ExysCanonicalTempPath $ExpectedPath
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    if (-not $root -or $fullPath.Equals($root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) -or
+        -not $fullPath.Equals($expectedFullPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The temporary-directory path is outside the approved location.'
+    }
+
+    $current = $root
+    $relative = $fullPath.Substring($root.Length)
+    foreach ($component in $relative.Split([char]'\', [StringSplitOptions]::RemoveEmptyEntries)) {
+        $current = Join-Path $current $component
+        $attributes = Get-ExysTempPathAttributes $current
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'The temporary-directory path contains a reparse point.'
+        }
+    }
+    if (($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+        throw 'The temporary-directory path is not a directory.'
+    }
+    return $fullPath
+}
+
+function Get-ExysCanonicalTempPath {
+    param([string]$Path)
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    if ([IO.Directory]::Exists($fullPath)) {
+        $fullPath = [IO.DirectoryInfo]::new($fullPath).FullName
+    }
+    return $fullPath.TrimEnd('\')
+}
+
+function Invoke-ExysClearTempContents {
+    param([string]$Path)
+
+    $attributes = Get-ExysTempPathAttributes $Path
+    if (($attributes -band [IO.FileAttributes]::Directory) -eq 0 -or
+        ($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'The temporary-directory target is not a safe directory.'
+    }
+    $removed = 0
+    $skippedReparse = 0
+    $failures = @{ InUse = 0; AccessDenied = 0; Other = 0; Enumeration = 0; ResidualDirectory = 0 }
+    $failurePaths = @{}
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    foreach ($entryPath in @(Get-ExysTempPathEntries $Path)) {
+        $stack.Push(@{ Path = [string]$entryPath; Visited = $false })
+    }
+
+    while ($stack.Count -gt 0) {
+        $node = $stack.Pop()
+        try {
+            $attributes = Get-ExysTempPathAttributes $node.Path
+        }
+        catch {
+            if ((Get-ExysTempFailureCategory $_.Exception) -eq 'Disappeared') {
+                continue
+            }
+            $category = Get-ExysTempFailureCategory $_.Exception
+            if ($category -eq 'Other') { $category = 'Enumeration' }
+            if (-not $failurePaths.ContainsKey($node.Path)) {
+                $failurePaths[$node.Path] = $category
+            }
+            continue
+        }
+        if ($null -eq $attributes) {
+            continue
+        }
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $skippedReparse++
+            continue
+        }
+
+        if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+            if (-not $node.Visited) {
+                try {
+                    $children = @(Get-ExysTempPathEntries $node.Path)
+                }
+                catch {
+                    $category = Get-ExysTempFailureCategory $_.Exception
+                    if ($category -eq 'Disappeared') { continue }
+                    if ($category -eq 'Other') { $category = 'Enumeration' }
+                    if (-not $failurePaths.ContainsKey($node.Path)) {
+                        $failurePaths[$node.Path] = $category
+                    }
+                    continue
+                }
+                $stack.Push(@{ Path = $node.Path; Visited = $true })
+                foreach ($child in $children) {
+                    $stack.Push(@{ Path = [string]$child; Visited = $false })
+                }
+                continue
+            }
+            try {
+                Remove-ExysTempDirectoryEntry $node.Path
+                $removed++
+            }
+            catch {
+                $category = Get-ExysTempFailureCategory $_.Exception
+                if ($category -ne 'Disappeared' -and -not $failurePaths.ContainsKey($node.Path)) {
+                    if (($_.Exception.HResult -band 0xffff) -eq 145) {
+                        $failurePaths[$node.Path] = 'ResidualDirectory'
+                    }
+                    else {
+                        $failurePaths[$node.Path] = $category
+                    }
+                }
+            }
+            continue
+        }
+
+        try {
+            Remove-ExysTempFileEntry $node.Path
+            $removed++
+        }
+        catch {
+            $category = Get-ExysTempFailureCategory $_.Exception
+            if ($category -ne 'Disappeared' -and -not $failurePaths.ContainsKey($node.Path)) {
+                $failurePaths[$node.Path] = $category
+            }
+        }
+    }
+
+    foreach ($category in $failurePaths.Values) {
+        if ($failures.ContainsKey($category)) {
+            $failures[$category]++
+        }
+        else {
+            $failures.Other++
+        }
+    }
+
+    $remaining = 0
+    $residualUnknown = $false
+    $scan = New-Object 'System.Collections.Generic.Stack[string]'
+    $scan.Push($Path)
+    while ($scan.Count -gt 0) {
+        $directory = $scan.Pop()
+        try {
+            $entries = @(Get-ExysTempPathEntries $directory)
+        }
+        catch {
+            if ((Get-ExysTempFailureCategory $_.Exception) -eq 'Disappeared') {
+                continue
+            }
+            $remaining++
+            $residualUnknown = $true
+            continue
+        }
+        foreach ($entryPath in $entries) {
+            $remaining++
+            try {
+                $entryAttributes = Get-ExysTempPathAttributes $entryPath
+                if ($null -eq $entryAttributes) {
+                    $remaining--
+                    continue
+                }
+                if (($entryAttributes -band [IO.FileAttributes]::Directory) -ne 0 -and
+                    ($entryAttributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    $scan.Push([string]$entryPath)
+                }
+            }
+            catch {
+                if ((Get-ExysTempFailureCategory $_.Exception) -ne 'Disappeared') {
+                    $residualUnknown = $true
+                }
+            }
+        }
+    }
+    return @{
+        Removed = $removed
+        Remaining = $remaining
+        SkippedReparse = $skippedReparse
+        Failures = $failures
+        ResidualUnknown = $residualUnknown
+    }
+}
+
+function Invoke-ExysClearTemp {
+    param([ValidateSet('User', 'Windows')][string]$Scope)
+
+    if ($Scope -notin @('User', 'Windows')) {
+        Write-Host '[FALHA] O escopo da pasta temporaria nao foi informado ou nao e valido.'
+        return 2
+    }
+    if ($Scope -eq 'User') {
+        if (-not $env:TEMP -or -not $env:LOCALAPPDATA) {
+            Write-Host '[FALHA] Nao foi possivel validar a pasta TEMP do usuario.'
+            return 2
+        }
+        $path = $env:TEMP
+        $expected = Join-Path $env:LOCALAPPDATA 'Temp'
+        $label = 'TEMP do usuario'
+    }
+    else {
+        if (-not $env:WINDIR) {
+            Write-Host '[FALHA] WINDIR nao esta definido; o TEMP do Windows nao pode ser validado.'
+            return 2
+        }
+        $path = Join-Path $env:WINDIR 'Temp'
+        $expected = $path
+        $label = 'TEMP do Windows'
+    }
+
+    try {
+        $safePath = Assert-ExysTempPath -Path $path -ExpectedPath $expected
+        $result = Invoke-ExysClearTempContents -Path $safePath
+    }
+    catch {
+        Write-Host "[FALHA] A pasta temporaria aprovada nao pode ser acessada com seguranca ($label). $($_.Exception.Message)"
+        return 2
+    }
+
+    if ($result.Remaining -eq 0 -and -not $result.ResidualUnknown) {
+        if ($result.Removed -eq 0) {
+            Write-Host "[IGNORADO] Nenhum item temporario precisava ser removido em $label."
+        }
+        else {
+            Write-Host "[OK] Itens temporarios removidos em $label`: $($result.Removed)."
+        }
+        return 0
+    }
+
+    Write-Host "[PARCIAL] $($result.Remaining) item(ns) permanecem em $label; $($result.Removed) foram removidos."
+    if ($result.Failures.InUse -gt 0) {
+        Write-Host "[DETALHE] $($result.Failures.InUse) arquivo(s) estavam em uso."
+    }
+    if ($result.Failures.AccessDenied -gt 0) {
+        Write-Host "[DETALHE] $($result.Failures.AccessDenied) item(ns) tiveram acesso negado."
+    }
+    if ($result.Failures.Enumeration -gt 0) {
+        Write-Host "[DETALHE] $($result.Failures.Enumeration) diretorio(s) nao puderam ser enumerados."
+    }
+    if ($result.Failures.ResidualDirectory -gt 0) {
+        Write-Host "[DETALHE] $($result.Failures.ResidualDirectory) diretorio(s) permaneceram nao vazios."
+    }
+    if ($result.Failures.Other -gt 0) {
+        Write-Host "[DETALHE] $($result.Failures.Other) item(ns) falharam por outro erro."
+    }
+    if ($result.SkippedReparse -gt 0) {
+        Write-Host "[DETALHE] $($result.SkippedReparse) reparse point(s) foram preservados sem atravessar seus destinos."
+    }
+    if ($result.ResidualUnknown) {
+        Write-Host '[DETALHE] A verificacao final foi inconclusiva em pelo menos um diretorio.'
+    }
+    return 3
+}
+
 function Invoke-ExysClearRecycleBin {
     if (-not (Test-ExysRecycleBinCommand)) {
         Write-Host '[FALHA] Clear-RecycleBin nao esta disponivel; nenhuma pasta foi removida como alternativa.'
@@ -1668,21 +2386,72 @@ function Invoke-ExysClearRecycleBin {
     $drives = @(Get-ExysRecycleBinDrives)
     if ($drives.Count -eq 0) {
         Write-Host '[IGNORADO] Nenhuma unidade local pronta foi encontrada.'
-        return 2
+        return 0
     }
 
     $sid = Get-ExysCurrentSid
     $failures = 0
+    $partial = 0
     foreach ($drive in $drives) {
-        $letter = $drive.Name.Substring(0, 1)
+        if ($drive.Name -notmatch '^([A-Za-z]):\\?$') {
+            $failures++
+            Write-Host '[FALHA] Uma unidade retornada pelo sistema tem um identificador invalido.'
+            continue
+        }
+        $letter = $Matches[1]
         try {
-            Clear-ExysRecycleBinDrive $letter
-            if (-not (Test-ExysRecycleBinEmpty $drive $sid)) {
-                $failures++
-                Write-Host "[PARCIAL] A Lixeira da unidade $letter`: ainda contem itens."
+            $before = Get-ExysRecycleBinSnapshot -Drive $drive -Sid $sid
+            if ($before.State -in @('Empty', 'Missing')) {
+                Write-Host "[IGNORADO] A Lixeira da unidade $letter`: ja estava vazia ou nao possui estrutura para a conta atual."
                 continue
             }
-            Write-Host "[OK] Lixeira da unidade $letter`: esvaziada para a conta atual."
+            if ($before.State -eq 'Unavailable') {
+                $failures++
+                Write-Host "[FALHA] A unidade $letter`: ficou indisponivel antes da limpeza."
+                continue
+            }
+            if ($before.State -ne 'HasItems') {
+                $failures++
+                Write-Host "[FALHA] O estado inicial da Lixeira da unidade $letter`: nao pode ser determinado."
+                continue
+            }
+
+            $clearError = $null
+            try {
+                Clear-ExysRecycleBinDrive $letter
+            }
+            catch {
+                $clearError = $_.Exception
+            }
+            $after = Get-ExysRecycleBinSnapshot -Drive $drive -Sid $sid
+            if ($after.State -in @('Empty', 'Missing')) {
+                if ($clearError) {
+                    $partial++
+                    Write-Host "[AVISO] A Lixeira da unidade $letter`: esta vazia segundo a verificacao posterior, mas o cmdlet retornou: $($clearError.Message)"
+                }
+                else {
+                    Write-Host "[OK] Lixeira da unidade $letter`: esvaziada e confirmada para a conta atual."
+                }
+                continue
+            }
+            if ($after.State -eq 'HasItems') {
+                if ($clearError) {
+                    $failures++
+                    Write-Host "[FALHA] A limpeza da Lixeira da unidade $letter`: falhou e ainda ha itens. $($clearError.Message)"
+                }
+                else {
+                    $partial++
+                    Write-Host "[PARCIAL] A Lixeira da unidade $letter`: ainda contem $($after.Count) item(ns) apos a limpeza."
+                }
+                continue
+            }
+            $failures++
+            if ($clearError) {
+                Write-Host "[FALHA] A Lixeira da unidade $letter`: nao pode ser confirmada apos um erro do cmdlet. $($clearError.Message)"
+            }
+            else {
+                Write-Host "[FALHA] A Lixeira da unidade $letter`: nao pode ser confirmada apos a operacao."
+            }
         }
         catch {
             $failures++
@@ -1690,6 +2459,9 @@ function Invoke-ExysClearRecycleBin {
         }
     }
     if ($failures -gt 0) {
+        return 2
+    }
+    if ($partial -gt 0) {
         return 3
     }
     return 0
@@ -1701,27 +2473,64 @@ function Test-ExysRecycleBinCommand {
 
 function Get-ExysRecycleBinDrives {
     return @([IO.DriveInfo]::GetDrives() | Where-Object {
-        $_.IsReady -and $_.DriveType -in @([IO.DriveType]::Fixed, [IO.DriveType]::Removable)
+        $_.DriveType -in @([IO.DriveType]::Fixed, [IO.DriveType]::Removable)
     })
+}
+
+function Test-ExysRecycleBinDriveReady {
+    param($Drive)
+
+    if ($Drive.PSObject.Properties['IsReady']) {
+        return [bool]$Drive.IsReady
+    }
+    return [bool]([IO.DriveInfo]::new([string]$Drive.Name).IsReady)
+}
+
+function Get-ExysRecycleBinEntries {
+    param([string]$Path)
+
+    return [IO.Directory]::GetFileSystemEntries($Path)
+}
+
+function Get-ExysRecycleBinSnapshot {
+    param(
+        $Drive,
+        [string]$Sid
+    )
+
+    if (-not (Test-ExysRecycleBinDriveReady $Drive)) {
+        return @{ State = 'Unavailable'; Count = 0 }
+    }
+    $root = Join-Path $Drive.Name '$Recycle.Bin'
+    $userBin = Join-Path $root $Sid
+    try {
+        [void](Get-ExysRecycleBinEntries $root)
+    }
+    catch [IO.DirectoryNotFoundException] {
+        return @{ State = 'Missing'; Count = 0 }
+    }
+    catch [IO.DriveNotFoundException] {
+        return @{ State = 'Unavailable'; Count = 0 }
+    }
+    try {
+        $entries = @(Get-ExysRecycleBinEntries $userBin)
+    }
+    catch [IO.DirectoryNotFoundException] {
+        return @{ State = 'Missing'; Count = 0 }
+    }
+    catch [IO.DriveNotFoundException] {
+        return @{ State = 'Unavailable'; Count = 0 }
+    }
+    if ($entries.Count -eq 0) {
+        return @{ State = 'Empty'; Count = 0 }
+    }
+    return @{ State = 'HasItems'; Count = $entries.Count }
 }
 
 function Clear-ExysRecycleBinDrive {
     param([string]$DriveLetter)
 
     Clear-RecycleBin -DriveLetter $DriveLetter -Force -ErrorAction Stop
-}
-
-function Test-ExysRecycleBinEmpty {
-    param(
-        $Drive,
-        [string]$Sid
-    )
-
-    $bin = Join-Path (Join-Path $Drive.Name '$Recycle.Bin') $Sid
-    if (-not (Test-Path -LiteralPath $bin -PathType Container)) {
-        return $true
-    }
-    return (@(Get-ChildItem -LiteralPath $bin -Force -ErrorAction Stop).Count -eq 0)
 }
 
 function Get-ExysUpdateCachePath {
@@ -1921,6 +2730,12 @@ if ($Action) {
             'Describe' { $result = Invoke-ExysDescribeState }
             'ClearRecycleBin' { $result = Invoke-ExysClearRecycleBin }
             'ClearUpdateCache' { $result = Invoke-ExysClearUpdateCache }
+            'Chkdsk' { $result = Invoke-ExysChkdsk -Drive $Drive -ScheduleOnReboot:$ScheduleOnReboot }
+            'ClearTemp' { $result = Invoke-ExysClearTemp -Scope $TempScope }
+            'CheckRebootPending' { $result = Invoke-ExysCheckRebootPending }
+            'CompareRebootPending' {
+                $result = Invoke-ExysClassifyRebootPending -BeforeResult $BeforeResult -AfterResult $AfterResult
+            }
             default {
                 Write-Host '[FALHA] Acao desconhecida.'
                 $result = 4

@@ -13,16 +13,16 @@ O **ExysClean** reúne tarefas de limpeza e manutenção do Windows usando ferra
 
 | Opção | O que faz |
 |---|---|
-| **1. Limpeza do sistema** | Limpa o cache DNS, a Lixeira da conta atual nas unidades locais prontas, o cache de downloads do Windows Update e pastas temporárias padrão. Verifica itens residuais e informa resultados parciais. |
-| **2. Reparar o Windows** | Executa DISM `/RestoreHealth` e depois SFC `/scannow`. A limpeza DISM `/StartComponentCleanup` é separada e opcional. Mantém a saída nativa e informa cada código. |
-| **3. Otimização de disco** | Permite desativar SysMain após confirmação e executar `chkdsk %SystemDrive% /f`. O CHKDSK pode agendar a verificação na inicialização. |
+| **1. Limpeza do sistema** | Limpa o cache DNS, tenta limpar a Lixeira da conta atual em unidades locais fixas/removíveis, o cache de downloads do Windows Update e pastas temporárias padrão. Distingue Lixeira vazia, unidade indisponível, erro e itens temporários residuais. |
+| **2. Reparar o Windows** | Executa DISM `/RestoreHealth` e depois SFC `/scannow`. A limpeza DISM `/StartComponentCleanup` é separada e opcional. Captura antes/depois indicadores de servicing, Windows Update, renomeações pendentes e volume marcado como sujo, sem atribuir a origem automaticamente à manutenção. |
+| **3. Otimização de disco** | Permite desativar SysMain após confirmação e executar `chkdsk %SystemDrive% /f`. Distingue verificação concluída, agendamento confirmado, recusa, falha e resultado indeterminado. |
 | **4. Otimização avançada** | Permite ativar Desempenho Máximo e gravar a política `TurnOffWindowsCopilot` para HKCU e HKLM, após confirmação. |
 | **5. Redefinir a rede** | Após confirmação, executa `ipconfig /release`, `netsh winsock reset` e `netsh int ip reset`. Winsock é a interface de rede do Windows; TCP/IP é o conjunto de protocolos de comunicação. |
 | **6. Modo completo** | Executa as opções 1 a 4; SysMain e energia não são alterados automaticamente. Se não houver falhas ou etapas parciais, oferece reinicialização cancelável após 60 segundos. |
 | **7. Restaurar configurações** | Mostra as alterações registradas, pede confirmação e tenta restaurar apenas os itens compatíveis com o estado salvo. |
 | **8. Sair** | Encerra o programa. |
 
-DISM (**Deployment Image Servicing and Management**) repara a imagem do Windows; SFC (**System File Checker**) verifica arquivos protegidos; CHKDSK verifica o sistema de arquivos; SysMain é um serviço de gerenciamento de desempenho. Cancelar uma confirmação não é tratado como falha.
+DISM (**Deployment Image Servicing and Management**) repara a imagem do Windows; SFC (**System File Checker**) verifica arquivos protegidos; CHKDSK verifica o sistema de arquivos; SysMain é um serviço de gerenciamento de desempenho. Cancelar uma confirmação não é tratado como falha. Uma mensagem de reinicialização pendente já existente ou observada após a manutenção é informada sem presumir sua origem.
 
 ## — Reversibilidade e segurança 🛡️
 
@@ -33,15 +33,15 @@ DISM (**Deployment Image Servicing and Management**) repara a imagem do Windows;
 - O GUID do plano de energia ativo é salvo. Um plano preexistente não é removido; um plano criado pelo ExysClean só pode ser removido após restaurar o original e confirmar que o plano criado não está ativo.
 - Os estados HKCU e HKLM da política do Copilot são guardados separadamente, incluindo tipo e dado originais. A restauração não exclui chaves que contenham outros valores.
 - Antes de restaurar, o programa compara o estado atual ao estado esperado. Alterações independentes são preservadas e o backup permanece disponível quando há conflito ou falha.
-- A Lixeira usa `Clear-RecycleBin`, por unidade e para a conta atual; não apaga `$Recycle.bin` diretamente. Se o cmdlet não estiver disponível, a operação falha sem fallback destrutivo.
+- A Lixeira usa `Clear-RecycleBin`, por unidade e para a conta atual; confirma o estado antes/depois e não apaga `$Recycle.bin` diretamente. Se o cmdlet não estiver disponível, a operação falha sem fallback destrutivo.
 - O cache do Windows Update não usa `net stop /y` nem altera tipos de inicialização. Se houver dependentes ativos, a etapa é ignorada; serviços parados pelo ExysClean são restaurados ao estado ativo original. Falhas de restauração são reportadas como parciais.
-- Pastas temporárias são validadas; arquivos em uso ou inacessíveis podem permanecer. A limpeza não altera permissões nem força a remoção de arquivos bloqueados.
+- Pastas temporárias são validadas contra os destinos esperados e reparse points não são atravessados. A saída informa contagens e motivos identificáveis para itens residuais; arquivos em uso ou inacessíveis podem permanecer. A limpeza não altera permissões nem força a remoção de arquivos bloqueados.
 - O auxiliar exige Windows PowerShell 5.1. O programa não usa `ExecutionPolicy Bypass`, não altera a política global e não baixa scripts. Se PowerShell estiver ausente ou bloqueado, a operação dependente informa a falha e não usa fallback inseguro.
 - A redefinição de rede não é reversível pelo backup do ExysClean; pode afetar VPNs, conexões e configurações de IP personalizadas.
 
 ## — Resultados e códigos de saída
 
-As etapas usam `[OK]`, `[AVISO]`, `[FALHA]`, `[PARCIAL]`, `[IGNORADO]`, `[CANCELADO]` e `[PENDENTE]`. O resultado do CHKDSK preserva o código original: `0` sem erros; `1` erros corrigidos; `2` limpeza executada ou não, conforme o contexto; `3` não foi possível verificar ou corrigir. Códigos que exigem atenção não são apresentados como sucesso absoluto.
+As etapas usam `[OK]`, `[AVISO]`, `[FALHA]`, `[PARCIAL]`, `[IGNORADO]`, `[CANCELADO]`, `[AGENDADO]` e `[PENDENTE]`. Para CHKDSK, os códigos nativos `0`, `1` e `2` são considerados conclusão; um agendamento só é confirmado com resposta afirmativa, mensagem explícita do CHKDSK e estado compatível antes/depois. Agendamento confirmado e resultado indeterminado retornam código `3`; erro real retorna `2`; uma recusa é informada como cancelamento. Marcador de volume preexistente não é atribuído à execução atual.
 
 | Código do processo | Significado |
 |---:|---|
@@ -65,7 +65,7 @@ Execute `ExysClean.bat` como administrador. Use CMD clássico ou Windows Termina
 
 ## — Testes e validação
 
-Os testes automatizados mantêm as funções reais de aplicação/restauração sob teste e simulam ACLs, registro, serviços, energia, Lixeira e cache. O arquivo de estado é exercitado em uma pasta temporária; não alteram o registro/serviços do Windows nem limpam arquivos de produção ou agendam reinício. Para executá-los em Windows PowerShell 5.1, a partir da raiz:
+Os testes automatizados mantêm as funções reais sob teste e simulam ACLs, registro, serviços, energia, Lixeira, CHKDSK, marcadores de reinicialização, cache e limpeza temporária em diretórios criados pela suíte. Não alteram o registro/serviços do Windows, limpam arquivos de produção ou agendam verificações/reinício. Para executá-los em Windows PowerShell 5.1, a partir da raiz:
 
 ```powershell
 powershell.exe -NoProfile -File .\tests\Test-ExysClean.ps1

@@ -91,6 +91,7 @@ set "TEMP_WINDOWS_SHORT="
 set "TEMP_VALIDADO="
 set "TEMP_VALIDADO_SHORT="
 set "CAMINHO_LIMPEZA="
+set "TEMP_SCOPE="
 echo.
 echo [1/4] Limpando o cache DNS...
 ipconfig /flushdns >nul 2>&1
@@ -173,6 +174,7 @@ if not exist "%TEMP_PATH%\." goto temp_inexistente
 set "TEMP_VALIDADO=%TEMP_PATH%"
 set "TEMP_VALIDADO_SHORT=%TEMP_PATH_SHORT%"
 set "CAMINHO_LIMPEZA=%TEMP_VALIDADO%"
+set "TEMP_SCOPE=User"
 call :limpar_diretorio
 goto :eof
 
@@ -191,9 +193,7 @@ goto :eof
 :temp_resolver_erro
 if exist "%TEMP%\." goto temp_inacessivel
 :temp_inexistente
-echo [IGNORADO] A pasta temporaria padrao nao foi encontrada.
-set "FALHA_LIMPEZA=1"
-call :registrar_resultado 3
+echo [IGNORADO] A pasta temporaria padrao nao existe; nenhum item pode existir nesse destino.
 goto :eof
 
 :temp_inacessivel
@@ -224,8 +224,12 @@ if defined TEMP_VALIDADO_SHORT if /i "%TEMP_VALIDADO_SHORT%"=="%TEMP_WINDOWS_SHO
     echo [IGNORADO] "%WINDIR%\Temp" ja foi tratada como pasta TEMP.
     goto :eof
 )
-if not exist "%TEMP_WINDOWS_PATH%\." goto :eof
+if not exist "%TEMP_WINDOWS_PATH%\." (
+    echo [IGNORADO] A pasta temporaria do Windows nao existe; nenhum item pode existir nesse destino.
+    goto :eof
+)
 set "CAMINHO_LIMPEZA=%TEMP_WINDOWS_PATH%"
+set "TEMP_SCOPE=Windows"
 call :limpar_diretorio
 goto :eof
 
@@ -243,51 +247,14 @@ goto :eof
 
 rem Limpa somente o conteudo do diretorio validado e verifica itens residuais.
 :limpar_diretorio
-if not defined CAMINHO_LIMPEZA goto limpar_diretorio_fim
-if "%CAMINHO_LIMPEZA%"=="" goto limpar_diretorio_fim
-pushd "%CAMINHO_LIMPEZA%" >nul 2>&1
-if errorlevel 1 goto limpar_diretorio_pushd_erro
-del /q /s "*.*" >nul 2>&1
-if errorlevel 1 (
-    echo [PARCIAL] Alguns arquivos nao puderam ser removidos de "%CAMINHO_LIMPEZA%".
-    set "FALHA_LIMPEZA=1"
-    call :registrar_resultado 3
-)
-set "RESIDUO_LIMPEZA="
-for /d %%x in (*) do if exist "%%x\." (
-    rd /s /q "%%x" >nul 2>&1
-    if errorlevel 1 (
-        echo [PARCIAL] Uma ou mais pastas nao puderam ser removidas de "%CAMINHO_LIMPEZA%".
-        set "FALHA_LIMPEZA=1"
-        call :registrar_resultado 3
-    )
-)
-for %%F in (*) do if exist "%%F" set "RESIDUO_LIMPEZA=1"
-for /d %%D in (*) do if exist "%%D\." set "RESIDUO_LIMPEZA=1"
-if defined RESIDUO_LIMPEZA (
-    echo [PARCIAL] Ainda ha arquivos, pastas ou erros de acesso em "%CAMINHO_LIMPEZA%".
-    set "FALHA_LIMPEZA=1"
-    call :registrar_resultado 3
-)
-popd
-goto limpar_diretorio_fim
-
-:limpar_diretorio_acesso
-echo [FALHA] Nao foi possivel acessar "%CAMINHO_LIMPEZA%" para limpeza.
-set "FALHA_LIMPEZA=1"
-call :registrar_resultado 2
-goto limpar_diretorio_fim
-
-:limpar_diretorio_pushd_erro
-if exist "%CAMINHO_LIMPEZA%\." goto limpar_diretorio_acesso
-goto limpar_diretorio_ausente
-
-:limpar_diretorio_ausente
-echo [IGNORADO] O diretorio "%CAMINHO_LIMPEZA%" nao existe.
-set "FALHA_LIMPEZA=1"
-call :registrar_resultado 3
+if not defined TEMP_SCOPE goto limpar_diretorio_fim
+call :executar_helper -Action ClearTemp -TempScope %TEMP_SCOPE%
+set "RESULTADO_HELPER=%errorlevel%"
+call :registrar_resultado %RESULTADO_HELPER%
+if not "%RESULTADO_HELPER%"=="0" set "FALHA_LIMPEZA=1"
 :limpar_diretorio_fim
 set "CAMINHO_LIMPEZA="
+set "TEMP_SCOPE="
 goto :eof
 
 :restaurar_configuracoes
@@ -353,6 +320,12 @@ rem O DISM/SFC usam a pagina original do terminal; 3010 indica sucesso com reini
 :manutencao_profunda
 set "FALHA_MANUTENCAO=0"
 set "PENDENTE_MANUTENCAO=0"
+set "PENDENTE_COMANDO=0"
+set "PENDENTE_ANTES=4"
+set "PENDENTE_DEPOIS=4"
+echo.
+call :executar_helper -Action CheckRebootPending
+set "PENDENTE_ANTES=%errorlevel%"
 echo.
 echo [1/2] Reparando a imagem do Windows com DISM...
 echo DISM (Deployment Image Servicing and Management) repara a imagem do Windows.
@@ -362,8 +335,9 @@ set "RESULTADO_COMANDO=%errorlevel%"
 if "%RESULTADO_COMANDO%"=="0" (
     echo [OK] DISM /RestoreHealth concluido.
 ) else if "%RESULTADO_COMANDO%"=="3010" (
-    echo [PENDENTE] DISM /RestoreHealth concluiu; e necessaria uma reinicializacao.
+    echo [PENDENTE] DISM /RestoreHealth concluiu e retornou o codigo 3010, que solicita reinicializacao.
     set "PENDENTE_MANUTENCAO=1"
+    set "PENDENTE_COMANDO=1"
     call :registrar_resultado 3
 ) else (
     echo [FALHA] DISM /RestoreHealth retornou codigo %RESULTADO_COMANDO%.
@@ -380,8 +354,9 @@ if "%RESULTADO_COMANDO%"=="0" (
     echo [OK] SFC /scannow concluiu.
 ) else (
     if "%RESULTADO_COMANDO%"=="3010" (
-        echo [PENDENTE] SFC /scannow concluiu; e necessaria uma reinicializacao.
+        echo [PENDENTE] SFC /scannow concluiu e retornou o codigo 3010, que solicita reinicializacao.
         set "PENDENTE_MANUTENCAO=1"
+        set "PENDENTE_COMANDO=1"
         call :registrar_resultado 3
     ) else (
         echo [FALHA] SFC /scannow retornou codigo %RESULTADO_COMANDO%.
@@ -405,8 +380,9 @@ set "RESULTADO_COMANDO=%errorlevel%"
 if "%RESULTADO_COMANDO%"=="0" (
     echo [OK] DISM /StartComponentCleanup concluiu.
 ) else if "%RESULTADO_COMANDO%"=="3010" (
-    echo [PENDENTE] DISM /StartComponentCleanup concluiu; e necessaria uma reinicializacao.
+    echo [PENDENTE] DISM /StartComponentCleanup concluiu e retornou o codigo 3010, que solicita reinicializacao.
     set "PENDENTE_MANUTENCAO=1"
+    set "PENDENTE_COMANDO=1"
     call :registrar_resultado 3
 ) else (
     echo [FALHA] DISM /StartComponentCleanup retornou codigo %RESULTADO_COMANDO%.
@@ -420,22 +396,25 @@ goto verificar_pendente_manutencao
 echo [IGNORADO] A limpeza de componentes nao foi executada.
 
 :verificar_pendente_manutencao
-reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending" >nul 2>&1
-if not errorlevel 1 set "PENDENTE_MANUTENCAO=1"
-reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired" >nul 2>&1
-if not errorlevel 1 set "PENDENTE_MANUTENCAO=1"
-reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager" /v PendingFileRenameOperations >nul 2>&1
-if not errorlevel 1 set "PENDENTE_MANUTENCAO=1"
-if "%PENDENTE_MANUTENCAO%"=="1" (
-    echo [PENDENTE] O Windows indica que uma reinicializacao e necessaria para concluir manutencao.
-    call :registrar_resultado 3
+call :executar_helper -Action CheckRebootPending
+set "PENDENTE_DEPOIS=%errorlevel%"
+call :executar_helper -Action CompareRebootPending -BeforeResult "%PENDENTE_ANTES%" -AfterResult "%PENDENTE_DEPOIS%"
+set "RESULTADO_HELPER=%errorlevel%"
+if not "%RESULTADO_HELPER%"=="0" (
+    set "PENDENTE_MANUTENCAO=1"
+    call :registrar_resultado %RESULTADO_HELPER%
 )
-if "%PENDENTE_MANUTENCAO%"=="1" (
-    echo [AVISO] A manutencao esta pendente de reinicializacao ou exige atencao adicional.
-) else if "%FALHA_MANUTENCAO%"=="0" (
-    echo [OK] Todas as etapas executadas concluiram sem falhas reportadas.
-) else (
+if "%PENDENTE_COMANDO%"=="1" (
+    echo [PENDENTE] Pelo menos um comando de manutencao solicitou reinicializacao por seu proprio codigo de saida.
+    echo [AVISO] A reinicializacao foi solicitada pelo codigo de saida do comando de manutencao.
+)
+if "%PENDENTE_MANUTENCAO%"=="1" if not "%PENDENTE_COMANDO%"=="1" (
+    echo [AVISO] O Windows ou um comando indica que reinicializacao pode ser necessaria; a origem nao sera presumida.
+)
+if "%FALHA_MANUTENCAO%"=="1" (
     echo [PARCIAL] A manutencao terminou com uma ou mais falhas; consulte cada resultado.
+) else if "%PENDENTE_MANUTENCAO%"=="0" (
+    echo [OK] Todas as etapas executadas concluiram sem falhas reportadas.
 )
 goto :eof
 
@@ -472,27 +451,25 @@ if errorlevel 1 goto executar_chkdsk
 goto chkdsk_cancelado
 
 :executar_chkdsk
-echo CHKDSK verifica o sistema de arquivos e pode solicitar confirmacao no idioma do Windows.
-chkdsk "%SystemDrive%" /f
-set "RESULTADO_COMANDO=%errorlevel%"
-if "%RESULTADO_COMANDO%"=="0" echo [OK] CHKDSK nao encontrou erros.
-if "%RESULTADO_COMANDO%"=="1" (
-    echo [AVISO] CHKDSK encontrou e corrigiu erros.
-    set "AVISO_CHKDSK=1"
+echo Se o Windows nao conseguir bloquear a unidade, o ExysClean pode solicitar o agendamento para a proxima inicializacao.
+choice /c SN /n /t 10 /d N /m "Se necessario, autoriza agendar a verificacao? (S/N, padrao N): "
+set "AGENDAR_CHKDSK="
+if errorlevel 2 goto executar_chkdsk_sem_agendar
+if errorlevel 1 set "AGENDAR_CHKDSK=1"
+:executar_chkdsk_iniciar
+if defined AGENDAR_CHKDSK (
+    call :executar_helper -Action Chkdsk -Drive "%SystemDrive%" -ScheduleOnReboot
+) else (
+    call :executar_helper -Action Chkdsk -Drive "%SystemDrive%"
 )
-if "%RESULTADO_COMANDO%"=="2" (
-    echo [AVISO] CHKDSK executou ou nao executou a limpeza; o resultado requer atencao.
-    call :registrar_resultado 3
-)
-if "%RESULTADO_COMANDO%"=="3" (
-    echo [FALHA] CHKDSK nao conseguiu verificar ou corrigir a unidade.
-    call :registrar_resultado 2
-)
-if %RESULTADO_COMANDO% GTR 3 (
-    echo [FALHA] CHKDSK retornou codigo nao documentado %RESULTADO_COMANDO%.
-    call :registrar_resultado 2
-)
+set "RESULTADO_HELPER=%errorlevel%"
+call :registrar_resultado %RESULTADO_HELPER%
+set "AGENDAR_CHKDSK="
 goto :eof
+
+:executar_chkdsk_sem_agendar
+set "AGENDAR_CHKDSK="
+goto executar_chkdsk_iniciar
 
 :chkdsk_cancelado
 echo [CANCELADO] CHKDSK cancelado; nenhum comando foi executado.

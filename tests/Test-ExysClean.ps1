@@ -3,6 +3,7 @@ Add-Type -AssemblyName System.ServiceProcess
 $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'ExysClean.Settings.ps1'
 . $helper
 
+$script:ProductionRecycleSnapshot = (Get-Command Get-ExysRecycleBinSnapshot).ScriptBlock
 $script:TestRoot = Join-Path $env:TEMP ('ExysClean Tests & [3.2]-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($script:TestRoot)
 $script:ExysTestStatePath = Join-Path $script:TestRoot 'settings-state.json'
@@ -21,8 +22,22 @@ $script:MockCacheReadFailure = $false
 $script:MockRecycleAvailable = $true
 $script:MockRecycleDrives = @()
 $script:MockRecycleCalls = @()
-$script:MockRecycleEmpty = @{}
+$script:MockRecycleSnapshots = @{}
+$script:MockRecycleSnapshotIndexes = @{}
+$script:MockRecycleSids = @()
+$script:MockRecycleEnumerationFailurePath = ''
 $script:MockRecycleFailure = ''
+$script:MockChkdskProcessResult = $null
+$script:MockChkdskDirtyStates = @()
+$script:MockChkdskDirtyIndex = 0
+$script:MockRebootSnapshot = $null
+$script:MockRebootSnapshotFailure = $false
+$script:MockTempRemoveFailurePath = ''
+$script:MockTempRemoveFailure = $null
+$script:MockTempEnumerationFailurePath = ''
+$script:MockTempReparsePath = ''
+$script:MockTempInjectedEntry = ''
+$script:MockTempInjectedEntryUsed = $false
 $script:MockInsecureDirectoryAcl = $false
 $script:MockInsecureFileAcl = $false
 $script:MockUnexpectedAclOwner = $false
@@ -356,17 +371,119 @@ function Get-ExysRecycleBinDrives {
     return $script:MockRecycleDrives
 }
 
+function Get-ExysRecycleBinSnapshot {
+    param($Drive, [string]$Sid)
+    $script:MockRecycleSids += $Sid
+    $letter = $Drive.Name.Substring(0, 1)
+    if (-not $script:MockRecycleSnapshots.ContainsKey($letter)) {
+        return @{ State = 'Unknown'; Count = 0 }
+    }
+    $snapshots = @($script:MockRecycleSnapshots[$letter])
+    $index = 0
+    if ($script:MockRecycleSnapshotIndexes.ContainsKey($letter)) {
+        $index = $script:MockRecycleSnapshotIndexes[$letter]
+    }
+    $script:MockRecycleSnapshotIndexes[$letter] = $index + 1
+    if ($index -ge $snapshots.Count) {
+        $index = $snapshots.Count - 1
+    }
+    if ($snapshots[$index] -is [Exception]) {
+        throw $snapshots[$index]
+    }
+    return $snapshots[$index]
+}
+
+function Get-ExysRecycleBinEntries {
+    param([string]$Path)
+    if ($Path -eq $script:MockRecycleEnumerationFailurePath) {
+        throw [UnauthorizedAccessException]::new('Recycle Bin enumeration denied.')
+    }
+    return [IO.Directory]::GetFileSystemEntries($Path)
+}
+
+function Get-ExysVolumeDirtyState {
+    param([string]$Drive)
+    if ($script:MockChkdskDirtyIndex -ge $script:MockChkdskDirtyStates.Count) {
+        return $null
+    }
+    $result = $script:MockChkdskDirtyStates[$script:MockChkdskDirtyIndex]
+    $script:MockChkdskDirtyIndex++
+    return $result
+}
+
+function Invoke-ExysChkdskProcess {
+    param([string]$Drive, [switch]$ScheduleOnReboot)
+    return $script:MockChkdskProcessResult
+}
+
+function Get-ExysRebootPendingSnapshot {
+    if ($script:MockRebootSnapshotFailure) {
+        throw 'Mock registry query failure.'
+    }
+    return $script:MockRebootSnapshot
+}
+
+function Test-MockTempPathMatch {
+    param([string]$Actual, [string]$Expected)
+    if (-not $Expected) {
+        return $false
+    }
+    return ([IO.Path]::GetFileName($Actual) -eq [IO.Path]::GetFileName($Expected) -and
+        [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($Actual)) -eq
+        [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($Expected)))
+}
+
+function Get-ExysTempPathAttributes {
+    param([string]$Path)
+    if (Test-MockTempPathMatch $Path $script:MockTempReparsePath) {
+        return ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)
+    }
+    try {
+        return [IO.File]::GetAttributes($Path)
+    }
+    catch [IO.FileNotFoundException] {
+        return $null
+    }
+    catch [IO.DirectoryNotFoundException] {
+        return $null
+    }
+}
+
+function Get-ExysTempPathEntries {
+    param([string]$Path)
+    if (Test-MockTempPathMatch $Path $script:MockTempEnumerationFailurePath) {
+        throw [UnauthorizedAccessException]::new('Enumeration access denied.')
+    }
+    $entries = @([IO.Directory]::GetFileSystemEntries($Path))
+    if ($Path -eq $env:TEMP -and $script:MockTempInjectedEntry -and -not $script:MockTempInjectedEntryUsed) {
+        $entries += $script:MockTempInjectedEntry
+        $script:MockTempInjectedEntryUsed = $true
+    }
+    return $entries
+}
+
+function Remove-ExysTempFileEntry {
+    param([string]$Path)
+    if ((Test-MockTempPathMatch $Path $script:MockTempRemoveFailurePath) -and $script:MockTempRemoveFailure) {
+        throw $script:MockTempRemoveFailure
+    }
+    [IO.File]::Delete($Path)
+}
+
+function Remove-ExysTempDirectoryEntry {
+    param([string]$Path)
+    if ((Test-MockTempPathMatch $Path $script:MockTempRemoveFailurePath) -and $script:MockTempRemoveFailure) {
+        throw $script:MockTempRemoveFailure
+    }
+    [IO.Directory]::Delete($Path, $false)
+}
+
 function Clear-ExysRecycleBinDrive {
     param([string]$DriveLetter)
     $script:MockRecycleCalls += $DriveLetter
     if ($script:MockRecycleFailure -eq $DriveLetter) {
         throw 'Mock recycle-bin failure.'
     }
-}
-
-function Test-ExysRecycleBinEmpty {
-    param($Drive, [string]$Sid)
-    return [bool]$script:MockRecycleEmpty[$Drive.Name.Substring(0, 1)]
 }
 
 function Reset-TestState {
@@ -401,8 +518,22 @@ function Reset-TestState {
     $script:MockRecycleAvailable = $true
     $script:MockRecycleDrives = @()
     $script:MockRecycleCalls = @()
-    $script:MockRecycleEmpty = @{}
+    $script:MockRecycleSnapshots = @{}
+    $script:MockRecycleSnapshotIndexes = @{}
+    $script:MockRecycleSids = @()
+    $script:MockRecycleEnumerationFailurePath = ''
     $script:MockRecycleFailure = ''
+    $script:MockChkdskProcessResult = $null
+    $script:MockChkdskDirtyStates = @()
+    $script:MockChkdskDirtyIndex = 0
+    $script:MockRebootSnapshot = $null
+    $script:MockRebootSnapshotFailure = $false
+    $script:MockTempRemoveFailurePath = ''
+    $script:MockTempRemoveFailure = $null
+    $script:MockTempEnumerationFailurePath = ''
+    $script:MockTempReparsePath = ''
+    $script:MockTempInjectedEntry = ''
+    $script:MockTempInjectedEntryUsed = $false
     $script:MockInsecureDirectoryAcl = $false
     $script:MockInsecureFileAcl = $false
     $script:MockUnexpectedAclOwner = $false
@@ -419,6 +550,15 @@ function Reset-TestState {
     $script:MockNeverCompleteUpdateServices = @()
     $script:MockNeverCompleteSysMainStop = $false
     $script:ExysServiceTimeoutSeconds = 30
+}
+
+function New-TestUserTempPath {
+    $localAppData = Join-Path $script:TestRoot ('Local-' + [guid]::NewGuid().ToString('N'))
+    $path = Join-Path $localAppData 'Temp'
+    [void][IO.Directory]::CreateDirectory($path)
+    $env:LOCALAPPDATA = $localAppData
+    $env:TEMP = $path
+    return $path
 }
 
 function New-MockUpdateService {
@@ -636,6 +776,26 @@ Invoke-Test 'created energy plan is deleted only after restoring the original' {
     Assert-True ($script:MockPowerPlans -contains '22222222-2222-2222-2222-222222222222') 'A preexisting plan was removed.'
 }
 
+Invoke-Test 'advanced settings apply and restore together while preserving originals' {
+    Reset-TestState
+    $preexistingPlan = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+    $script:MockPowerPlans = @($preexistingPlan)
+    $originalHklmKind = $script:MockSettings.CopilotHKLM.Kind
+    $originalHklmData = $script:MockSettings.CopilotHKLM.Data
+    Assert-Equal (Invoke-ExysApply -Names @('PowerPlan', 'CopilotHKCU', 'CopilotHKLM')) 0 'Combined advanced apply failed.'
+    $saved = Read-ExysState $script:ExysTestStatePath
+    Assert-Equal $saved.Items.PowerPlan.Original '11111111-1111-1111-1111-111111111111' 'Original active plan was not saved.'
+    Assert-Equal $saved.Items.CopilotHKLM.Original.Kind 'DWord' 'Original HKLM value type was not saved.'
+    Assert-Equal $saved.Items.CopilotHKLM.Original.Data 0 'Original HKLM data was not saved.'
+    Assert-Equal $script:MockSettings.PowerPlan $preexistingPlan 'Preexisting performance plan was not activated.'
+    Assert-Equal (Invoke-ExysRestore) 0 'Combined advanced restore failed.'
+    Assert-Equal $script:MockSettings.PowerPlan '11111111-1111-1111-1111-111111111111' 'Original active plan was not restored.'
+    Assert-Equal $script:MockPowerPlans.Count 1 'Restore removed a preexisting power plan.'
+    Assert-Equal $script:MockSettings.CopilotHKCU.ValueExists $false 'Absent HKCU value was not restored.'
+    Assert-Equal $script:MockSettings.CopilotHKLM.Kind $originalHklmKind 'HKLM registry type was not restored.'
+    Assert-Equal $script:MockSettings.CopilotHKLM.Data $originalHklmData 'HKLM registry data was not restored.'
+}
+
 Invoke-Test 'failed created-plan deletion preserves state for safe retry' {
     Reset-TestState
     $script:MockPowerFailure = 'Delete'
@@ -818,10 +978,98 @@ Invoke-Test 'Recycle Bin uses current-user drive calls and reports partial resul
         [pscustomobject]@{ Name = 'C:\' },
         [pscustomobject]@{ Name = 'D:\' }
     )
-    $script:MockRecycleEmpty = @{ C = $true; D = $false }
+    $script:MockRecycleSnapshots = @{
+        C = @(@{ State = 'HasItems'; Count = 1 }, @{ State = 'Empty'; Count = 0 })
+        D = @(@{ State = 'HasItems'; Count = 2 }, @{ State = 'HasItems'; Count = 2 })
+    }
     $code = Invoke-ExysClearRecycleBin
     Assert-Equal $code 3 'Residual Recycle Bin items were not classified as partial.'
     Assert-Equal ($script:MockRecycleCalls -join ',') 'C,D' 'Not all available drives were passed to the per-user operation.'
+    Assert-True ($script:MockRecycleSids -contains $script:MockCurrentSid) 'Recycle Bin state was not queried for the current account SID.'
+}
+
+Invoke-Test 'Recycle Bin already empty or structurally absent is benign' {
+    Reset-TestState
+    $script:MockRecycleDrives = @([pscustomobject]@{ Name = 'C:\' })
+    $script:MockRecycleSnapshots = @{
+        C = @(@{ State = 'Empty'; Count = 0 })
+    }
+    Assert-Equal (Invoke-ExysClearRecycleBin) 0 'An already-empty Recycle Bin was not accepted.'
+    Assert-Equal $script:MockRecycleCalls.Count 0 'Clear-RecycleBin was called when the account bin was empty.'
+    $script:MockRecycleSnapshots.C = @(@{ State = 'Missing'; Count = 0 })
+    $script:MockRecycleSnapshotIndexes.C = 0
+    Assert-Equal (Invoke-ExysClearRecycleBin) 0 'A missing account bin structure was not treated as benign.'
+}
+
+Invoke-Test 'Recycle Bin unavailable or inaccessible is a failure' {
+    Reset-TestState
+    $script:MockRecycleDrives = @([pscustomobject]@{ Name = 'C:\' })
+    $script:MockRecycleSnapshots = @{ C = @(@{ State = 'Unavailable'; Count = 0 }) }
+    Assert-Equal (Invoke-ExysClearRecycleBin) 2 'An unavailable drive was not reported as failure.'
+    $script:MockRecycleSnapshotIndexes.C = 0
+    $script:MockRecycleSnapshots.C = @([UnauthorizedAccessException]::new('Access denied.'))
+    Assert-Equal (Invoke-ExysClearRecycleBin) 2 'Access denied was not reported as failure.'
+}
+
+Invoke-Test 'Recycle Bin cmdlet error is not hidden by residuals or empty confirmation' {
+    Reset-TestState
+    $script:MockRecycleDrives = @([pscustomobject]@{ Name = 'C:\' })
+    $script:MockRecycleSnapshots = @{
+        C = @(@{ State = 'HasItems'; Count = 1 }, @{ State = 'HasItems'; Count = 1 })
+    }
+    $script:MockRecycleFailure = 'C'
+    Assert-Equal (Invoke-ExysClearRecycleBin) 2 'A cmdlet failure with residual items was not a failure.'
+    $script:MockRecycleFailure = ''
+    $script:MockRecycleSnapshotIndexes.C = 0
+    $script:MockRecycleSnapshots.C = @(@{ State = 'HasItems'; Count = 1 }, @{ State = 'Empty'; Count = 0 })
+    $script:MockRecycleFailure = 'C'
+    Assert-Equal (Invoke-ExysClearRecycleBin) 3 'A cmdlet failure followed by an empty state was silently promoted to success.'
+}
+
+Invoke-Test 'Recycle Bin post-operation confirmation errors are not success' {
+    Reset-TestState
+    $script:MockRecycleDrives = @([pscustomobject]@{ Name = 'C:\' })
+    $script:MockRecycleSnapshots = @{
+        C = @(@{ State = 'HasItems'; Count = 1 }, [UnauthorizedAccessException]::new('Confirmation denied.'))
+    }
+    Assert-Equal (Invoke-ExysClearRecycleBin) 2 'A failed confirmation was not reported as failure.'
+    $script:MockRecycleSnapshotIndexes.C = 0
+    $script:MockRecycleSnapshots.C = @(@{ State = 'Unknown'; Count = 0 })
+    Assert-Equal (Invoke-ExysClearRecycleBin) 2 'An indeterminate initial state was not reported as failure.'
+}
+
+Invoke-Test 'Recycle Bin snapshot classifies real test-directory structures safely' {
+    Reset-TestState
+    $drivePath = Join-Path $script:TestRoot ('Recycle-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($drivePath)
+    $drive = [pscustomobject]@{ Name = $drivePath; IsReady = $true }
+    $snapshot = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    Assert-Equal $snapshot.State 'Missing' 'A missing Recycle Bin structure was not identified.'
+    $recycleRoot = Join-Path $drivePath '$Recycle.Bin'
+    [void][IO.Directory]::CreateDirectory($recycleRoot)
+    $snapshot = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    Assert-Equal $snapshot.State 'Missing' 'A missing current-user bin was not identified.'
+    $userBin = Join-Path $recycleRoot $script:MockCurrentSid
+    [void][IO.Directory]::CreateDirectory($userBin)
+    $snapshot = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    Assert-Equal $snapshot.State 'Empty' 'An empty current-user bin was not identified.'
+    [IO.File]::WriteAllText((Join-Path $userBin 'test-entry'), 'test')
+    $snapshot = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    Assert-Equal $snapshot.State 'HasItems' 'Recycle Bin items were not detected.'
+    Assert-Equal $snapshot.Count 1 'Recycle Bin item count was incorrect.'
+    $drive.IsReady = $false
+    $snapshot = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    Assert-Equal $snapshot.State 'Unavailable' 'An unavailable drive was not detected.'
+    $drive.IsReady = $true
+    $script:MockRecycleEnumerationFailurePath = $recycleRoot
+    $thrown = $false
+    try {
+        $null = & $script:ProductionRecycleSnapshot -Drive $drive -Sid $script:MockCurrentSid
+    }
+    catch {
+        $thrown = $true
+    }
+    Assert-True $thrown 'An enumeration access error was treated as a missing structure.'
 }
 
 Invoke-Test 'missing Clear-RecycleBin fails without a destructive fallback' {
@@ -830,6 +1078,245 @@ Invoke-Test 'missing Clear-RecycleBin fails without a destructive fallback' {
     $script:MockRecycleDrives = @([pscustomobject]@{ Name = 'C:\' })
     Assert-Equal (Invoke-ExysClearRecycleBin) 2 'Unavailable PowerShell cmdlet was not reported as failure.'
     Assert-Equal $script:MockRecycleCalls.Count 0 'Fallback operation ran without Clear-RecycleBin.'
+}
+
+Invoke-Test 'CHKDSK distinguishes completion, scheduling, cancellation, failure and uncertainty' {
+    $completed = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = 0
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $completed.State 'Completed' 'Normal CHKDSK completion was not recognized.'
+    foreach ($exitCode in @(1, 2)) {
+        $completedWithWork = Get-ExysChkdskOutcome -ProcessResult @{
+            Started = $true; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = $exitCode
+        } -DirtyBefore $false -DirtyAfter $false
+        Assert-Equal $completedWithWork.State 'Completed' "Successful CHKDSK exit code $exitCode was not recognized."
+    }
+
+    $portugueseSchedule = 'Este volume ser' + [char]0x00E1 + ' verificado da pr' + [char]0x00F3 + 'xima vez em que o sistema for reiniciado.'
+    foreach ($message in @(
+        $portugueseSchedule,
+        'This volume will be checked the next time the system restarts.'
+    )) {
+        $scheduled = Get-ExysChkdskOutcome -ProcessResult @{
+            Started = $true; Output = @($message); Response = 'Yes'; UnsupportedPrompt = $false; ExitCode = 3
+        } -DirtyBefore $false -DirtyAfter $true
+        Assert-Equal $scheduled.State 'Scheduled' "Scheduling confirmation was not recognized: $message"
+        Assert-Equal $scheduled.ExitCode 3 'A confirmed schedule did not return the attention exit code.'
+    }
+
+    $cancelled = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @(); Response = 'No'; UnsupportedPrompt = $false; ExitCode = 0
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $cancelled.State 'Cancelled' 'A declined schedule was not classified as cancelled.'
+    $startFailure = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $false; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = $null; Error = 'Cannot start.'
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $startFailure.State 'Failed' 'Failure to start CHKDSK was not classified as failure.'
+    $exitFailure = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = 5
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $exitFailure.State 'Failed' 'A nonzero CHKDSK error exit code was not classified as failure.'
+    $declinedWithError = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @(); Response = 'No'; UnsupportedPrompt = $false; ExitCode = 5
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $declinedWithError.State 'Failed' 'A real process error was hidden by a declined schedule.'
+}
+
+Invoke-Test 'CHKDSK prompt handling accepts only an explicit schedule consent' {
+    $portuguesePrompt = 'Deseja agendar a verifica' + [char]0x00E7 + [char]0x00E3 + 'o deste volume para a pr' +
+        [char]0x00F3 + 'xima vez em que o sistema for reiniciado? (S/N)'
+    $ptAccepted = Get-ExysChkdskPromptDecision -Line $portuguesePrompt -PromptText $portuguesePrompt -ScheduleOnReboot
+    Assert-Equal $ptAccepted.Answer 'S' 'Portuguese schedule consent was not mapped to its affirmative choice.'
+    Assert-Equal $ptAccepted.Response 'Yes' 'Portuguese consent was not retained as affirmative evidence.'
+    $enAccepted = Get-ExysChkdskPromptDecision `
+        -Line 'Would you like to schedule this volume for the next restart? (Y/N)' `
+        -PromptText 'Would you like to schedule this volume for the next restart? (Y/N)' `
+        -ScheduleOnReboot
+    Assert-Equal $enAccepted.Answer 'Y' 'English schedule consent was not mapped to its affirmative choice.'
+    $declined = Get-ExysChkdskPromptDecision -Line $portuguesePrompt -PromptText $portuguesePrompt
+    Assert-Equal $declined.Answer 'N' 'The default schedule response was not negative.'
+    Assert-Equal $declined.Response 'No' 'A declined schedule was not retained.'
+    $unsupported = Get-ExysChkdskPromptDecision `
+        -Line 'Fix file system errors? (Y/N)' -PromptText 'Fix file system errors? (Y/N)' -ScheduleOnReboot
+    Assert-Equal $unsupported.Answer 'N' 'An unsupported prompt was not answered conservatively.'
+    Assert-True $unsupported.UnsupportedPrompt 'An unsupported CHKDSK question was not marked indeterminate.'
+    $unsupportedOutcome = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @(); Response = ''; UnsupportedPrompt = $true; ExitCode = 0
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $unsupportedOutcome.State 'Indeterminate' 'An unsupported interactive question was presented as success.'
+}
+
+Invoke-Test 'CHKDSK requires evidence and does not claim a preexisting schedule' {
+    $absentMessage = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @('Some output without a scheduling confirmation.'); Response = 'Yes'; UnsupportedPrompt = $false; ExitCode = 0
+    } -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $absentMessage.State 'Indeterminate' 'Scheduling without confirmation text was not indeterminate.'
+    $contradictory = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @('This volume will be checked the next time the system restarts.'); Response = 'No'; UnsupportedPrompt = $false; ExitCode = 0
+    } -DirtyBefore $false -DirtyAfter $true
+    Assert-Equal $contradictory.State 'Indeterminate' 'Contradictory refusal and scheduling evidence was not indeterminate.'
+    $preexisting = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @('This volume will be checked the next time the system restarts.'); Response = 'Yes'; UnsupportedPrompt = $false; ExitCode = 3
+    } -DirtyBefore $true -DirtyAfter $true
+    Assert-Equal $preexisting.State 'PreexistingVolumeState' 'A preexisting dirty state was incorrectly attributed to this operation.'
+    $unknown = Get-ExysChkdskOutcome -ProcessResult @{
+        Started = $true; Output = @('This volume will be checked the next time the system restarts.'); Response = 'Yes'; UnsupportedPrompt = $false; ExitCode = 3
+    } -DirtyBefore $null -DirtyAfter $null
+    Assert-Equal $unknown.State 'Indeterminate' 'An unverifiable volume state was promoted to scheduled.'
+}
+
+Invoke-Test 'CHKDSK helper preserves operation states in its exit codes' {
+    Reset-TestState
+    $script:MockChkdskProcessResult = @{
+        Started = $true; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = 0
+    }
+    $script:MockChkdskDirtyStates = @($false, $false)
+    Assert-Equal (Invoke-ExysChkdsk -Drive 'C:') 0 'Completed CHKDSK returned a non-success code.'
+
+    $message = 'This volume will be checked the next time the system restarts.'
+    $script:MockChkdskProcessResult = @{
+        Started = $true; Output = @($message); Response = 'Yes'; UnsupportedPrompt = $false; ExitCode = 3
+    }
+    $script:MockChkdskDirtyIndex = 0
+    $script:MockChkdskDirtyStates = @($false, $true)
+    Assert-Equal (Invoke-ExysChkdsk -Drive 'C:' -ScheduleOnReboot) 3 'A confirmed schedule did not return the pending code.'
+
+    $script:MockChkdskProcessResult = @{
+        Started = $true; Output = @(); Response = 'No'; UnsupportedPrompt = $false; ExitCode = 0
+    }
+    $script:MockChkdskDirtyIndex = 0
+    $script:MockChkdskDirtyStates = @($false, $false)
+    Assert-Equal (Invoke-ExysChkdsk -Drive 'C:') 0 'A declined schedule did not remain a nonfailure.'
+
+    $script:MockChkdskProcessResult = @{
+        Started = $false; Output = @(); Response = ''; UnsupportedPrompt = $false; ExitCode = $null; Error = 'Cannot start.'
+    }
+    $script:MockChkdskDirtyIndex = 0
+    $script:MockChkdskDirtyStates = @($false, $false)
+    Assert-Equal (Invoke-ExysChkdsk -Drive 'C:') 2 'A process-start failure did not reach the Batch-facing failure code.'
+}
+
+Invoke-Test 'reboot markers distinguish none, preexisting, observed-after and unknown' {
+    Assert-True (-not (Test-ExysPendingFileRenameValue @())) 'An empty file-rename marker was treated as pending.'
+    Assert-True (-not (Test-ExysPendingFileRenameValue @(''))) 'An empty file-rename value was treated as pending.'
+    Assert-True (Test-ExysPendingFileRenameValue @('old', 'new')) 'A populated file-rename marker was ignored.'
+    Assert-True (-not (Test-ExysPendingFileRenameValue '')) 'An empty string marker was treated as pending.'
+    $portugueseClean = 'O volume C: n' + [char]0x00E3 + 'o est' + [char]0x00E1 + ' sujo.'
+    $portugueseDirty = 'O volume C: est' + [char]0x00E1 + ' sujo.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @($portugueseClean) 0) $false 'Portuguese clean-volume output was not parsed.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @($portugueseDirty) 0) $true 'Portuguese dirty-volume output was not parsed.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @('Volume C: is not dirty.') 0) $false 'English clean-volume output was not parsed.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @('Volume C: is dirty.') 0) $true 'English dirty-volume output was not parsed.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @('Unknown localized response.') 0) $null 'An unknown localized output was assigned a state.'
+    Assert-Equal (ConvertFrom-ExysVolumeDirtyOutput @('Volume C: is dirty.') 1) $null 'A failed fsutil query was assigned a state.'
+    Assert-Equal (Invoke-ExysClassifyRebootPending -BeforeResult '0' -AfterResult '0') 0 'No reboot markers were not classified as none.'
+    Assert-Equal (Invoke-ExysClassifyRebootPending -BeforeResult '3' -AfterResult '3') 3 'A preexisting marker was not distinguished.'
+    Assert-Equal (Invoke-ExysClassifyRebootPending -BeforeResult '0' -AfterResult '3') 3 'A marker appearing after baseline was not distinguished.'
+    Assert-Equal (Invoke-ExysClassifyRebootPending -BeforeResult '4' -AfterResult '0') 3 'An unavailable baseline was not classified as unknown.'
+    Assert-Equal (Invoke-ExysClassifyRebootPending -BeforeResult '0' -AfterResult '4') 3 'An unavailable post-operation query was not classified as unknown.'
+
+    Reset-TestState
+    $script:MockRebootSnapshot = @{ Any = $false; Complete = $true }
+    Assert-Equal (Invoke-ExysCheckRebootPending) 0 'No pending marker returned an incorrect helper code.'
+    $script:MockRebootSnapshot = @{ Any = $true; Complete = $true }
+    Assert-Equal (Invoke-ExysCheckRebootPending) 3 'A pending marker returned an incorrect helper code.'
+    $script:MockRebootSnapshotFailure = $true
+    Assert-Equal (Invoke-ExysCheckRebootPending) 4 'A registry query failure was hidden.'
+}
+
+Invoke-Test 'maintenance Batch records reboot baseline and avoids claiming causal attribution' {
+    $batchPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'ExysClean.bat'
+    $helperPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'ExysClean.Settings.ps1'
+    $batch = [IO.File]::ReadAllText($batchPath)
+    $helper = [IO.File]::ReadAllText($helperPath)
+    Assert-True ($batch.Contains('call :executar_helper -Action CheckRebootPending')) 'Batch does not query reboot markers before and after maintenance.'
+    Assert-True ($batch.Contains('-Action CompareRebootPending')) 'Batch does not classify before/after reboot marker state.'
+    Assert-True ($helper.Contains('O Windows indica reinicializacao pendente apos a manutencao; a origem nao foi identificada.')) 'Unknown reboot-pending origin is not reported.'
+    Assert-True (-not $batch.Contains('O Windows indica que uma reinicializacao e necessaria para concluir manutencao.')) 'Batch retains the misleading maintenance-causation message.'
+    Assert-True ($batch.Contains('PENDENTE_COMANDO')) 'Batch does not preserve command-specific reboot exit status.'
+    Assert-True ($batch.Contains('if "%RESULTADO_HELPER%"=="3" exit /b 3')) 'Batch does not preserve pending/indeterminate helper results.'
+    Assert-True ($batch.Contains('if "%RESULTADO_HELPER%"=="2" exit /b 2')) 'Batch does not preserve helper failure results.'
+    Assert-True ($batch.Contains('call :registrar_resultado %RESULTADO_HELPER%')) 'Batch does not pass CHKDSK results to the shared result classifier.'
+}
+
+Invoke-Test 'temporary cleanup handles empty and removable user temp folders' {
+    Reset-TestState
+    $temp = New-TestUserTempPath
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 0 'An empty temporary folder was not successful.'
+    $file = Join-Path $temp 'temporary-file.tmp'
+    $subdirectory = Join-Path $temp 'nested'
+    [IO.File]::WriteAllText($file, 'test')
+    [void][IO.Directory]::CreateDirectory($subdirectory)
+    [IO.File]::WriteAllText((Join-Path $subdirectory 'nested.tmp'), 'test')
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 0 'Removable temporary entries were not successful.'
+    Assert-True (-not [IO.Directory]::EnumerateFileSystemEntries($temp).GetEnumerator().MoveNext()) 'Temporary entries remained after successful cleanup.'
+}
+
+Invoke-Test 'temporary cleanup reports locked and denied files as partial' {
+    Reset-TestState
+    $temp = New-TestUserTempPath
+    $file = Join-Path $temp 'blocked.tmp'
+    [IO.File]::WriteAllText($file, 'test')
+    $script:MockTempRemoveFailurePath = $file
+    $script:MockTempRemoveFailure = [IO.IOException]::new('File is in use.', [int]0x80070020)
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 3 'An in-use temporary file was not reported as partial.'
+    Assert-True ([IO.File]::Exists($file)) 'The simulated locked file was unexpectedly removed.'
+
+    $script:MockTempRemoveFailure = [UnauthorizedAccessException]::new('Access denied.')
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 3 'An access-denied temporary file was not reported as partial.'
+    Assert-Equal (Get-ExysTempFailureCategory $script:MockTempRemoveFailure) 'AccessDenied' 'Access denied was not categorized.'
+}
+
+Invoke-Test 'temporary cleanup handles disappearing, residual and removal failures' {
+    Reset-TestState
+    $temp = New-TestUserTempPath
+    $file = Join-Path $temp 'disappeared.tmp'
+    $script:MockTempInjectedEntry = $file
+    $script:MockTempInjectedEntryUsed = $false
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 0 'An item disappearing during enumeration was not benign.'
+
+    $subdirectory = Join-Path $temp 'residual'
+    [void][IO.Directory]::CreateDirectory($subdirectory)
+    $script:MockTempRemoveFailurePath = $subdirectory
+    $script:MockTempRemoveFailure = [IO.IOException]::new('Directory is not empty.', [int]0x80070091)
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 3 'A residual subdirectory was not classified as partial.'
+    Assert-True ([IO.Directory]::Exists($subdirectory)) 'The residual directory was unexpectedly removed.'
+    $result = Invoke-ExysClearTempContents -Path (Get-ExysCanonicalTempPath $temp)
+    Assert-Equal $result.Failures.ResidualDirectory 1 'A non-empty residual directory was not distinguished from other errors.'
+}
+
+Invoke-Test 'temporary cleanup reports enumeration failures and preserves reparse points' {
+    Reset-TestState
+    $temp = New-TestUserTempPath
+    $subdirectory = Join-Path $temp 'protected'
+    [void][IO.Directory]::CreateDirectory($subdirectory)
+    [IO.File]::WriteAllText((Join-Path $subdirectory 'keep.tmp'), 'test')
+    $script:MockTempEnumerationFailurePath = $subdirectory
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 3 'A directory enumeration failure was not classified as partial.'
+    $script:MockTempEnumerationFailurePath = ''
+    $script:MockTempReparsePath = $subdirectory
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 3 'A reparse point was not retained as a partial result.'
+    Assert-True ([IO.File]::Exists((Join-Path $subdirectory 'keep.tmp'))) 'Cleanup traversed a protected reparse point.'
+}
+
+Invoke-Test 'temporary cleanup rejects inaccessible and unsafe destinations' {
+    Reset-TestState
+    $temp = New-TestUserTempPath
+    $aliasPath = Join-Path $script:TestRoot 'alias-temp'
+    [void][IO.Directory]::CreateDirectory($aliasPath)
+    $longPath = [IO.DirectoryInfo]::new($aliasPath).FullName
+    Assert-Equal (Assert-ExysTempPath -Path $aliasPath -ExpectedPath $longPath) $longPath 'Equivalent short and long paths were not accepted.'
+    $env:TEMP = Join-Path $temp 'missing'
+    Assert-Equal (Invoke-ExysClearTemp -Scope User) 2 'A missing approved destination was not a failure.'
+    Assert-Equal (Invoke-ExysClearTemp) 2 'A missing scope did not fail closed.'
+    $thrown = $false
+    try {
+        [void](Assert-ExysTempPath -Path $script:TestRoot -ExpectedPath (Join-Path $env:LOCALAPPDATA 'Temp'))
+    }
+    catch {
+        $thrown = $true
+    }
+    Assert-True $thrown 'An unsafe temporary path was accepted.'
 }
 
 Invoke-Test 'cache cleanup restores only originally running services' {

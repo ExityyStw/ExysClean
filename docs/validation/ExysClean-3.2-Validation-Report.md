@@ -3,7 +3,8 @@
 ## A. Identificacao
 
 - Versao analisada: 3.2
-- Commit de referencia: `23114e7` (`Enhance ExysClean functionality and testing`)
+- Commit de referencia: `467785f` (`Enhance validation report and testing suite for ExysClean 3.2`), HEAD de `origin/main` no momento da auditoria
+- Alteracoes locais nao commitadas nesta rodada: correcao minima em `Invoke-ExysChkdskProcess` (secao K); sem commit, push ou tag realizados
 - Estado inicial do workspace: limpo; `git status --porcelain` nao retornou modificacoes locais
 - Data: 2026-12-29
 - Ambiente de desenvolvimento: Windows, PowerShell 5.1
@@ -130,8 +131,59 @@ Nenhum problema critico ou alto confirmado no codigo foi encontrado nesta audito
 - Permanecem pendentes em VM os fluxos reais de CHKDSK e sua interacao/localizacao, comportamento real de `Clear-RecycleBin`, DISM/SFC e os cenarios Windows 10/11. Nenhum desses resultados e declarado validado.
 - A observacao do usuario de que o CHKDSK informou agendamento aceito e de que DISM/SFC terminaram enquanto havia indicador de reinicializacao pendente foi mantida como cenario observado, nao como evidencia de comportamento universal ou causalidade.
 
+## K. Rodada de auditoria final de estabilizacao (Devin, 2026-12-29)
+
+Escopo: auditoria estatica completa de `ExysClean.bat`, `ExysClean.Settings.ps1`, `tests/Test-ExysClean.ps1`, `README.md` e deste relatorio, com congelamento de funcionalidades. Nenhuma operacao destrutiva real foi executada no host de desenvolvimento.
+
+### K.1. Base auditada
+
+- Repositorio: `https://github.com/ExityyStw/ExysClean`
+- Branch: `main`; HEAD local = `origin/main` = `467785fac071d23e06ef528a48bab2c0913aac17`
+- Workspace inicial limpo; nenhuma alteracao local preexistente.
+- Ambiente: Windows NT 10.0.26300 (Windows 11), Windows PowerShell `5.1.26100.10248`.
+- Ferramentas de VM (`Get-VM`, `VBoxManage`, `vmrun`): nao detectadas; validacao real em VMs permanece pendente.
+
+### K.2. Resultado reproduzido nesta rodada
+
+Comando executado a partir da raiz do projeto:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -File ./tests/Test-ExysClean.ps1
+```
+
+- Execucao 1 (antes da correcao): 58 marcadores PASS, 0 FAIL, exit code 0.
+- Analise sintatica (`PSParser::Tokenize`): 0 erros em `ExysClean.Settings.ps1` e 0 em `tests/Test-ExysClean.ps1`.
+- `git diff --check`: sem problemas de whitespace.
+- Execucao 2 e 3 (apos a correcao, incluindo contagem de PASS): 58 PASS, 0 FAIL, exit code 0 em ambas.
+
+Sobre a diferenca 41 vs 58 testes: os 41 PASS pertencem a auditoria do commit `23114e7` (secao C), anterior a expansao da suite nas rodadas `068d428`/`467785f`. Os 58 PASS sao o total atual da suite e foram reproduzidos nesta rodada; nao sao um resultado herdado.
+
+### K.3. Defeito encontrado e corrigido
+
+| ID | Gravidade | Arquivo | Funcao | Descricao |
+|---|---|---|---|---|
+| EXYS-3.2-D01 | Media | `ExysClean.Settings.ps1` | `Invoke-ExysChkdskProcess` | Uma excecao apos o inicio do processo mas com `chkdsk.exe` ja encerrado fazia o bloco `catch` retornar `Started=$false`, classificando como `Failed` uma execucao que podia ter concluido ou agendado. Correcao minima: o `catch` agora reutiliza o resultado real (exit code e saida coletada) quando o processo ja terminou, e so retorna `Started=$false` quando o processo nao iniciou ou permanece em execucao. A classificacao final continua em `Get-ExysChkdskOutcome`, que nunca promove resultado inconclusivo a sucesso. |
+
+Nao foi adicionado teste unitario dedicado porque a funcao e a fronteira com o processo real; a validacao dessa fronteira permanece na matriz de VM. A suite completa (58 testes) e a analise sintatica foram reexecutadas apos a correcao, sem regressao.
+
+### K.4. Observacoes sem alteracao de codigo
+
+- `AVISO_CHKDSK` no Batch e definido como vazio e nunca recebe valor; o ramo `if defined AVISO_CHKDSK` e codigo morto, sem efeito funcional. Mantido por congelamento de funcionalidades.
+- `Invoke-ExysChkdskProcess` nao possui timeout global: um prompt interativo nao reconhecido poderia, em teoria, manter o processo aguardando entrada. O reconhecimento cobre os formularios PT/EN do prompt de agendamento do `chkdsk /f`; qualquer prompt com opcoes nao reconhecido e respondido conservadoramente com a opcao negativa. Um timeout arbitrario poderia abortar verificacoes longas legitimas, portanto nenhum limite foi inventado; o comportamento real do processo sera verificado em VM.
+- Ausencia de `%TEMP%` do usuario e ausencia de `%WINDIR%\Temp` sao tratadas de forma ligeiramente diferente no Batch (ignorada silenciosamente vs. registrada como pendencia); ambas sao benignas e nao alteram arquivos.
+
+### K.5. Cobertura de testes auditada
+
+A suite executa as funcoes reais de producao contra diretorios temporarios isolados e substitui apenas fronteiras externas (ACL snapshot, registro, servicos, powercfg, Lixeira, fsutil, processo CHKDSK e marcadores de reinicializacao). Nao ha mock da funcao central sob teste nos cenarios de estado/restauracao, temporarios e classificacao CHKDSK. Estado e variaveis de ambiente sao reiniciados por teste e o diretorio temporario da suite e removido ao final.
+
+### K.6. Pendencias que permanecem
+
+- Validacao ponta a ponta em VMs Windows 10 e Windows 11 (matriz da secao 12 da missao): nao executada; nenhuma ferramenta de VM disponivel.
+- Processo real do `chkdsk.exe`, `powercfg -duplicatescheme`, `Clear-RecycleBin` real, DISM/SFC, reset de rede e transicoes reais de servicos: nao executados no host por politica de protecao do ambiente.
+- Estas pendencias nao sao defeitos de codigo; sao ausencia de evidencia de integracao real.
+
 ## J. Decisao de release
 
-**Nao aprovado para release.**
+**Nao aprovado para release — classificado como ESTABILIZADO, VALIDACAO PENDENTE.**
 
-A conclusao de ausencia de defeito confirmado refere-se a auditoria anterior, antes dos cenarios funcionais listados na secao I. Esta rodada corrigiu classificacoes e diagnosticos comprovados por testes automatizados; a aprovacao continua bloqueada ate a validacao real em Windows 10 e Windows 11 e a evidencia dos grupos funcionais em VMs descartaveis.
+A auditoria da rodada K confirmou a suite automatizada (58 PASS, 0 FAIL, exit code 0, Windows PowerShell 5.1), corrigiu um unico defeito de classificacao no tratamento de erro do processo CHKDSK e nao encontrou outros defeitos confirmados. O codigo esta estavel no ambiente efetivamente testado, mas a aprovacao para release continua bloqueada ate a validacao real em VMs Windows 10 e Windows 11, conforme a matriz da secao 12 da missao.

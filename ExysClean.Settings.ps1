@@ -265,16 +265,18 @@ function Invoke-ExysChkdskProcess {
     $process.add_OutputDataReceived($outputHandler)
     $process.add_ErrorDataReceived($outputHandler)
 
+    $started = $false
+    $output = New-Object 'System.Collections.Generic.List[string]'
+    $promptText = ''
+    $response = ''
+    $unsupportedPrompt = $false
     try {
         if (-not $process.Start()) {
             return @{ Started = $false; Error = 'chkdsk.exe could not be started.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
         }
+        $started = $true
         $process.BeginOutputReadLine()
         $process.BeginErrorReadLine()
-        $output = New-Object 'System.Collections.Generic.List[string]'
-        $promptText = ''
-        $response = ''
-        $unsupportedPrompt = $false
         $line = $null
         do {
             while ($queue.TryDequeue([ref]$line)) {
@@ -310,13 +312,34 @@ function Invoke-ExysChkdskProcess {
         }
     }
     catch {
-        if ($process -and -not $process.HasExited) {
+        if ($started -and -not $process.HasExited) {
             try {
                 $process.StandardInput.Close()
                 [void]$process.WaitForExit(5000)
             }
             catch {
                 Write-Warning "CHKDSK process cleanup after an error was incomplete: $($_.Exception.Message)"
+            }
+        }
+        if ($started -and $process.HasExited) {
+            $line = $null
+            while ($queue.TryDequeue([ref]$line)) {
+                [void]$output.Add($line)
+                $line = $null
+            }
+            $exitCode = $null
+            try {
+                $exitCode = $process.ExitCode
+            }
+            catch {
+            }
+            return @{
+                Started = $true
+                Error = ''
+                ExitCode = $exitCode
+                Output = @($output.ToArray())
+                Response = $response
+                UnsupportedPrompt = $unsupportedPrompt
             }
         }
         return @{ Started = $false; Error = $_.Exception.Message; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }

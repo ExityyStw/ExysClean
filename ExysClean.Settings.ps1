@@ -231,6 +231,14 @@ function Get-ExysChkdskPromptDecision {
     }
 }
 
+function New-ExysChkdskProcess {
+    param([Diagnostics.ProcessStartInfo]$StartInfo)
+
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $StartInfo
+    return $process
+}
+
 function Invoke-ExysChkdskProcess {
     param(
         [string]$Drive,
@@ -239,10 +247,9 @@ function Invoke-ExysChkdskProcess {
 
     $executable = Join-Path $env:SystemRoot 'System32\chkdsk.exe'
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-        return @{ Started = $false; Error = 'chkdsk.exe was not found.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+        return @{ Started = $false; Error = 'chkdsk.exe was not found.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false; CaptureError = '' }
     }
 
-    $process = New-Object Diagnostics.Process
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $executable
     $startInfo.Arguments = ('"{0}" /f' -f $Drive)
@@ -251,100 +258,289 @@ function Invoke-ExysChkdskProcess {
     $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    $process.StartInfo = $startInfo
 
-    $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
-    $sharedQueue = $queue
-    $outputAction = {
-        param($sender, $eventArgs)
-        if ($null -ne $eventArgs.Data) {
-            [void]$sharedQueue.Enqueue([string]$eventArgs.Data)
-        }
-    }.GetNewClosure()
-    $outputHandler = [Diagnostics.DataReceivedEventHandler]$outputAction
-    $process.add_OutputDataReceived($outputHandler)
-    $process.add_ErrorDataReceived($outputHandler)
-
+    $process = New-ExysChkdskProcess -StartInfo $startInfo
     $started = $false
+    $stdinFailed = $false
     $output = New-Object 'System.Collections.Generic.List[string]'
+    $pendingLines = New-Object 'System.Collections.Generic.List[string]'
     $promptText = ''
     $response = ''
     $unsupportedPrompt = $false
+    $captureError = ''
+    $stdoutTask = $null
+    $stderrTask = $null
+    $stdoutEof = $false
+    $stderrEof = $false
+    $line = $null
+
+    function Add-ExysCaptureError {
+        param([string]$Detail)
+        if ($Detail) {
+            $script:ExysChkdskCaptureError = (@($script:ExysChkdskCaptureError, $Detail) | Where-Object { $_ }) -join ' | '
+        }
+    }
+
     try {
         if (-not $process.Start()) {
-            return @{ Started = $false; Error = 'chkdsk.exe could not be started.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+            return @{ Started = $false; Error = 'chkdsk.exe could not be started.'; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false; CaptureError = '' }
         }
         $started = $true
-        $process.BeginOutputReadLine()
-        $process.BeginErrorReadLine()
-        $line = $null
+        $script:ExysChkdskCaptureError = ''
+        try {
+            $stdoutTask = $process.StandardOutput.ReadLineAsync()
+        }
+        catch {
+            Add-ExysCaptureError "stdout read: $($_.Exception.Message)"
+            try {
+                $stdoutTask = $process.StandardOutput.ReadLineAsync()
+            }
+            catch {
+                Add-ExysCaptureError "stdout read retry: $($_.Exception.Message)"
+                $stdoutEof = $true
+            }
+        }
+        try {
+            $stderrTask = $process.StandardError.ReadLineAsync()
+        }
+        catch {
+            Add-ExysCaptureError "stderr read: $($_.Exception.Message)"
+            try {
+                $stderrTask = $process.StandardError.ReadLineAsync()
+            }
+            catch {
+                Add-ExysCaptureError "stderr read retry: $($_.Exception.Message)"
+                $stderrEof = $true
+            }
+        }
+
         do {
-            while ($queue.TryDequeue([ref]$line)) {
-                [void]$output.Add($line)
-                Write-Host $line
-                $promptText = ($promptText + "`n" + $line)
-                $decision = Get-ExysChkdskPromptDecision -Line $line -PromptText $promptText -ScheduleOnReboot:$ScheduleOnReboot
-                if (-not $response -and $decision.HasChoice) {
-                    $response = $decision.Response
-                    $unsupportedPrompt = $unsupportedPrompt -or $decision.UnsupportedPrompt
-                    $process.StandardInput.WriteLine($decision.Answer)
-                    $process.StandardInput.Flush()
+            while ($null -ne $stdoutTask -and $stdoutTask.IsCompleted) {
+                $completedTask = $stdoutTask
+                $stdoutTask = $null
+                try {
+                    $line = $completedTask.Result
+                }
+                catch {
+                    Add-ExysCaptureError "stdout read: $($_.Exception.Message)"
+                    $stdoutEof = $true
+                    break
+                }
+                if ($null -eq $line) {
+                    $stdoutEof = $true
+                }
+                else {
+                    [void]$pendingLines.Add($line)
+                    try {
+                        $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                    }
+                    catch {
+                        Add-ExysCaptureError "stdout read: $($_.Exception.Message)"
+                        $stdoutEof = $true
+                    }
                 }
                 $line = $null
             }
-            if (-not $process.HasExited) {
+            while ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+                $completedTask = $stderrTask
+                $stderrTask = $null
+                try {
+                    $line = $completedTask.Result
+                }
+                catch {
+                    Add-ExysCaptureError "stderr read: $($_.Exception.Message)"
+                    $stderrEof = $true
+                    break
+                }
+                if ($null -eq $line) {
+                    $stderrEof = $true
+                }
+                else {
+                    [void]$pendingLines.Add($line)
+                    try {
+                        $stderrTask = $process.StandardError.ReadLineAsync()
+                    }
+                    catch {
+                        Add-ExysCaptureError "stderr read: $($_.Exception.Message)"
+                        $stderrEof = $true
+                    }
+                }
+                $line = $null
+            }
+
+            foreach ($pendingLine in $pendingLines) {
+                [void]$output.Add($pendingLine)
+                Write-Host $pendingLine
+                $promptText = ($promptText + "`n" + $pendingLine)
+                $decision = Get-ExysChkdskPromptDecision -Line $pendingLine -PromptText $promptText -ScheduleOnReboot:$ScheduleOnReboot
+                if (-not $response -and $decision.HasChoice -and -not $stdinFailed) {
+                    try {
+                        $process.StandardInput.WriteLine($decision.Answer)
+                        $process.StandardInput.Flush()
+                        $response = $decision.Response
+                        $unsupportedPrompt = $unsupportedPrompt -or $decision.UnsupportedPrompt
+                    }
+                    catch {
+                        $stdinFailed = $true
+                        Add-ExysCaptureError "stdin: $($_.Exception.Message)"
+                        try {
+                            $process.StandardInput.Close()
+                        }
+                        catch {
+                        }
+                    }
+                }
+            }
+            $pendingLines.Clear()
+
+            if ($process.HasExited) {
+                Start-Sleep -Milliseconds 50
+            }
+            else {
                 [void]$process.WaitForExit(100)
             }
-        } while (-not $process.HasExited -or -not $queue.IsEmpty)
-        $process.WaitForExit()
-        while ($queue.TryDequeue([ref]$line)) {
-            [void]$output.Add($line)
-            Write-Host $line
-            $line = $null
+        } while (-not $stdoutEof -or -not $stderrEof -or -not $process.HasExited)
+
+        try {
+            $process.WaitForExit()
         }
+        catch {
+            Add-ExysCaptureError "final wait: $($_.Exception.Message)"
+        }
+        $exitCode = $null
+        try {
+            if ($process.HasExited) {
+                $exitCode = $process.ExitCode
+            }
+        }
+        catch {
+            Add-ExysCaptureError "exit code: $($_.Exception.Message)"
+        }
+        $captureError = $script:ExysChkdskCaptureError
         return @{
             Started = $true
             Error = ''
-            ExitCode = $process.ExitCode
+            ExitCode = $exitCode
             Output = @($output.ToArray())
             Response = $response
             UnsupportedPrompt = $unsupportedPrompt
+            CaptureError = $captureError
         }
     }
     catch {
-        if ($started -and -not $process.HasExited) {
+        $failure = $_.Exception.Message
+        if (-not $started) {
+            return @{ Started = $false; Error = $failure; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false; CaptureError = '' }
+        }
+        Add-ExysCaptureError $failure
+        if (-not $stdinFailed) {
             try {
                 $process.StandardInput.Close()
-                [void]$process.WaitForExit(5000)
             }
             catch {
-                Write-Warning "CHKDSK process cleanup after an error was incomplete: $($_.Exception.Message)"
+                Add-ExysCaptureError "stdin close: $($_.Exception.Message)"
             }
+            $stdinFailed = $true
         }
-        if ($started -and $process.HasExited) {
-            $line = $null
-            while ($queue.TryDequeue([ref]$line)) {
-                [void]$output.Add($line)
-                $line = $null
-            }
-            $exitCode = $null
-            try {
+        try {
+            do {
+                while ($null -ne $stdoutTask -and $stdoutTask.IsCompleted) {
+                    $completedTask = $stdoutTask
+                    $stdoutTask = $null
+                    try {
+                        $line = $completedTask.Result
+                    }
+                    catch {
+                        Add-ExysCaptureError "stdout read: $($_.Exception.Message)"
+                        $stdoutEof = $true
+                        break
+                    }
+                    if ($null -eq $line) {
+                        $stdoutEof = $true
+                    }
+                    else {
+                        [void]$output.Add($line)
+                        Write-Host $line
+                        try {
+                            $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                        }
+                        catch {
+                            Add-ExysCaptureError "stdout read: $($_.Exception.Message)"
+                            $stdoutEof = $true
+                        }
+                    }
+                    $line = $null
+                }
+                while ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+                    $completedTask = $stderrTask
+                    $stderrTask = $null
+                    try {
+                        $line = $completedTask.Result
+                    }
+                    catch {
+                        Add-ExysCaptureError "stderr read: $($_.Exception.Message)"
+                        $stderrEof = $true
+                        break
+                    }
+                    if ($null -eq $line) {
+                        $stderrEof = $true
+                    }
+                    else {
+                        [void]$output.Add($line)
+                        Write-Host $line
+                        try {
+                            $stderrTask = $process.StandardError.ReadLineAsync()
+                        }
+                        catch {
+                            Add-ExysCaptureError "stderr read: $($_.Exception.Message)"
+                            $stderrEof = $true
+                        }
+                    }
+                    $line = $null
+                }
+                $pendingLines.Clear()
+                if ($process.HasExited) {
+                    Start-Sleep -Milliseconds 50
+                }
+                else {
+                    [void]$process.WaitForExit(100)
+                }
+            } while (-not $stdoutEof -or -not $stderrEof -or -not $process.HasExited)
+        }
+        catch {
+            Add-ExysCaptureError "drain: $($_.Exception.Message)"
+        }
+        try {
+            $process.WaitForExit()
+        }
+        catch {
+            Add-ExysCaptureError "final wait: $($_.Exception.Message)"
+        }
+        $exitCode = $null
+        try {
+            if ($process.HasExited) {
                 $exitCode = $process.ExitCode
             }
-            catch {
-            }
-            return @{
-                Started = $true
-                Error = ''
-                ExitCode = $exitCode
-                Output = @($output.ToArray())
-                Response = $response
-                UnsupportedPrompt = $unsupportedPrompt
+            else {
+                Add-ExysCaptureError 'process still running at return'
             }
         }
-        return @{ Started = $false; Error = $_.Exception.Message; ExitCode = $null; Output = @(); Response = ''; UnsupportedPrompt = $false }
+        catch {
+            Add-ExysCaptureError "exit code: $($_.Exception.Message)"
+        }
+        $captureError = $script:ExysChkdskCaptureError
+        return @{
+            Started = $true
+            Error = ''
+            ExitCode = $exitCode
+            Output = @($output.ToArray())
+            Response = $response
+            UnsupportedPrompt = $unsupportedPrompt
+            CaptureError = $captureError
+        }
     }
     finally {
+        Remove-Variable -Name ExysChkdskCaptureError -Scope Script -ErrorAction SilentlyContinue
         $process.Dispose()
     }
 }
@@ -358,6 +554,13 @@ function Get-ExysChkdskOutcome {
 
     if (-not $ProcessResult.Started) {
         return @{ State = 'Failed'; ExitCode = 2; Detail = [string]$ProcessResult.Error }
+    }
+    $captureErrorText = ''
+    if ($ProcessResult.Contains('CaptureError')) {
+        $captureErrorText = [string]$ProcessResult['CaptureError']
+    }
+    if ($captureErrorText) {
+        return @{ State = 'Indeterminate'; ExitCode = 3; Detail = "CHKDSK output capture was incomplete: $captureErrorText" }
     }
     $text = (@($ProcessResult.Output) -join "`n").Normalize([Text.NormalizationForm]::FormD)
     $text = [regex]::Replace($text, '\p{Mn}', '').ToLowerInvariant()

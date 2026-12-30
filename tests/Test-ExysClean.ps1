@@ -4,6 +4,7 @@ $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'ExysClean.Settings.ps1'
 . $helper
 
 $script:ProductionRecycleSnapshot = (Get-Command Get-ExysRecycleBinSnapshot).ScriptBlock
+$script:ProductionChkdskProcess = (Get-Command Invoke-ExysChkdskProcess).ScriptBlock
 $script:TestRoot = Join-Path $env:TEMP ('ExysClean Tests & [3.2]-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($script:TestRoot)
 $script:ExysTestStatePath = Join-Path $script:TestRoot 'settings-state.json'
@@ -53,6 +54,18 @@ $script:MockStopTransitions = @{}
 $script:MockStartTransitions = @{}
 $script:MockNeverCompleteUpdateServices = @()
 $script:MockNeverCompleteSysMainStop = $false
+$script:MockChkdskStartOk = $true
+$script:MockChkdskStdoutReadFailures = 0
+$script:MockChkdskStderrReadFailures = 0
+$script:MockChkdskStdinWriteFails = $false
+$script:MockChkdskStdinFlushFails = $false
+$script:MockChkdskWaitFailures = 0
+$script:MockChkdskExitCodeFails = $false
+$script:MockChkdskExitCode = 0
+$script:MockChkdskEvents = @()
+$script:MockChkdskProcessInstance = $null
+$script:MockChkdskDisposed = $false
+$script:MockChkdskUseRealProcess = $false
 $script:ExysServiceTimeoutSeconds = 30
 
 function Assert-True {
@@ -549,6 +562,18 @@ function Reset-TestState {
     $script:MockStartTransitions = @{}
     $script:MockNeverCompleteUpdateServices = @()
     $script:MockNeverCompleteSysMainStop = $false
+    $script:MockChkdskStartOk = $true
+    $script:MockChkdskStdoutReadFailures = 0
+    $script:MockChkdskStderrReadFailures = 0
+    $script:MockChkdskStdinWriteFails = $false
+    $script:MockChkdskStdinFlushFails = $false
+    $script:MockChkdskWaitFailures = 0
+    $script:MockChkdskExitCodeFails = $false
+    $script:MockChkdskExitCode = 0
+    $script:MockChkdskEvents = @()
+    $script:MockChkdskProcessInstance = $null
+    $script:MockChkdskDisposed = $false
+    $script:MockChkdskUseRealProcess = $false
     $script:ExysServiceTimeoutSeconds = 30
 }
 
@@ -571,6 +596,193 @@ function New-MockUpdateService {
         Status = $Status
         DependentServices = $Dependents
     }
+}
+
+class ExysMockChkdskStdin {
+    [bool]$Closed = $false
+    [string]$LastLine = ''
+    [int]$WriteCount = 0
+
+    [void] WriteLine([string]$Text) {
+        if ($script:MockChkdskStdinWriteFails) {
+            throw 'Mock stdin write failure.'
+        }
+        $this.WriteCount++
+        $this.LastLine = $Text
+    }
+
+    [void] Flush() {
+        if ($script:MockChkdskStdinFlushFails) {
+            throw 'Mock stdin flush failure.'
+        }
+    }
+
+    [void] Close() {
+        $this.Closed = $true
+    }
+}
+
+class ExysMockChkdskStream {
+    hidden [System.Collections.Queue]$Lines = [System.Collections.Queue]::new()
+    hidden [System.Threading.Tasks.TaskCompletionSource[object]]$PendingRead = $null
+    hidden [bool]$ExitSeen = $false
+    hidden [string]$Kind = ''
+
+    ExysMockChkdskStream([string]$StreamKind) {
+        $this.Kind = $StreamKind
+    }
+
+    [System.Threading.Tasks.Task[object]] ReadLineAsync() {
+        $failures = $script:MockChkdskStdoutReadFailures
+        if ($this.Kind -eq 'Err') {
+            $failures = $script:MockChkdskStderrReadFailures
+        }
+        if ($failures -gt 0) {
+            $streamName = 'stdout'
+            if ($this.Kind -eq 'Err') {
+                $streamName = 'stderr'
+                $script:MockChkdskStderrReadFailures--
+            }
+            else {
+                $script:MockChkdskStdoutReadFailures--
+            }
+            throw ("Mock {0} read start failure." -f $streamName)
+        }
+        if ($this.Lines.Count -gt 0) {
+            $ready = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
+            $ready.SetResult([string]$this.Lines.Dequeue())
+            return $ready.Task
+        }
+        if ($this.ExitSeen) {
+            $done = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
+            $done.SetResult($null)
+            return $done.Task
+        }
+        if ($null -eq $this.PendingRead) {
+            $this.PendingRead = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
+        }
+        return $this.PendingRead.Task
+    }
+
+    [void] PushLine([string]$Text) {
+        [void]$this.Lines.Enqueue($Text)
+        if ($null -ne $this.PendingRead) {
+            $pending = $this.PendingRead
+            $this.PendingRead = $null
+            $pending.SetResult([string]$this.Lines.Dequeue())
+        }
+    }
+
+    [void] MarkExit() {
+        $this.ExitSeen = $true
+    }
+
+    [void] FlushPending() {
+        if ($null -eq $this.PendingRead) {
+            return
+        }
+        $pending = $this.PendingRead
+        $this.PendingRead = $null
+        if ($this.Lines.Count -gt 0) {
+            $pending.SetResult([string]$this.Lines.Dequeue())
+        }
+        else {
+            $pending.SetResult($null)
+        }
+    }
+}
+
+class ExysMockChkdskProcess {
+    [bool]$HasExited = $false
+    [bool]$Disposed = $false
+    [object]$ExitCode = $null
+    [object]$StandardInput
+    [ExysMockChkdskStream]$StandardOutput
+    [ExysMockChkdskStream]$StandardError
+
+    ExysMockChkdskProcess() {
+        $this.StandardInput = [ExysMockChkdskStdin]::new()
+        $this.StandardOutput = [ExysMockChkdskStream]::new('Out')
+        $this.StandardError = [ExysMockChkdskStream]::new('Err')
+    }
+
+    [bool] Start() {
+        if (-not $script:MockChkdskStartOk) {
+            throw 'Mock process start failure.'
+        }
+        return $true
+    }
+
+    [void] WaitForExit() {
+        $this.PumpEvents(-1)
+    }
+
+    [void] WaitForExit([int]$Milliseconds) {
+        $this.PumpEvents($Milliseconds)
+    }
+
+    hidden [void] PumpEvents([int]$Milliseconds) {
+        if ($Milliseconds -ge 0 -and $script:MockChkdskWaitFailures -gt 0) {
+            $script:MockChkdskWaitFailures--
+            throw 'Mock wait failure.'
+        }
+        while ($script:MockChkdskEvents.Count -gt 0) {
+            $step = $script:MockChkdskEvents[0]
+            $script:MockChkdskEvents = @($script:MockChkdskEvents | Select-Object -Skip 1)
+            if ($step.Kind -eq 'Line') {
+                if ($step.Stream -eq 'Err') {
+                    $this.StandardError.PushLine([string]$step.Text)
+                }
+                else {
+                    $this.StandardOutput.PushLine([string]$step.Text)
+                }
+            }
+            elseif ($step.Kind -eq 'Exit') {
+                $this.HasExited = $true
+                if (-not $script:MockChkdskExitCodeFails) {
+                    $this.ExitCode = [int]$step.Code
+                }
+                $this.StandardOutput.MarkExit()
+                $this.StandardError.MarkExit()
+            }
+        }
+        $this.StandardOutput.FlushPending()
+        $this.StandardError.FlushPending()
+        if (-not $this.HasExited -and $script:MockChkdskEvents.Count -eq 0) {
+            $this.HasExited = $true
+            if ($null -eq $this.ExitCode -and -not $script:MockChkdskExitCodeFails) {
+                $this.ExitCode = [int]$script:MockChkdskExitCode
+            }
+            $this.StandardOutput.MarkExit()
+            $this.StandardError.MarkExit()
+            $this.StandardOutput.FlushPending()
+            $this.StandardError.FlushPending()
+        }
+    }
+
+    [void] Dispose() {
+        $this.Disposed = $true
+        $script:MockChkdskDisposed = $true
+    }
+}
+
+function New-ExysChkdskProcess {
+    param([Diagnostics.ProcessStartInfo]$StartInfo)
+
+    if ($script:MockChkdskUseRealProcess) {
+        $process = New-Object Diagnostics.Process
+        $realInfo = New-Object Diagnostics.ProcessStartInfo
+        $realInfo.FileName = (Join-Path $env:SystemRoot 'System32\cmd.exe')
+        $realInfo.Arguments = '/c echo exys-benign-out&echo exys-benign-err 1>&2&exit /b 0'
+        $realInfo.UseShellExecute = $false
+        $realInfo.RedirectStandardInput = $true
+        $realInfo.RedirectStandardOutput = $true
+        $realInfo.RedirectStandardError = $true
+        $process.StartInfo = $realInfo
+        return $process
+    }
+    $script:MockChkdskProcessInstance = [ExysMockChkdskProcess]::new()
+    return $script:MockChkdskProcessInstance
 }
 
 $script:TestFailures = 0
@@ -1387,6 +1599,154 @@ Invoke-Test 'service restore failure is classified partial' {
     $code = Invoke-ExysClearUpdateCache
     Assert-Equal $code 3 'Service restore failure was not classified as partial.'
     Assert-Equal $script:MockUpdateServices.wuauserv.Status ([System.ServiceProcess.ServiceControllerStatus]::Stopped) 'Mock did not preserve the failed restoration state.'
+}
+
+Invoke-Test 'CHKDSK process reports start failure without claiming it ran' {
+    Reset-TestState
+    $script:MockChkdskStartOk = $false
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True (-not $result.Started) 'A failed Start() was reported as started.'
+    Assert-True ($result.Error -match 'start failure') 'Start failure detail was lost.'
+    Assert-True $script:MockChkdskDisposed 'Process resources were not released after start failure.'
+}
+
+Invoke-Test 'CHKDSK process preserves started state when stdout capture fails' {
+    Reset-TestState
+    $script:MockChkdskStdoutReadFailures = 1
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = 'chkdsk output line' },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True $result.Started 'A started process was misclassified after a capture failure.'
+    Assert-True ($result.CaptureError -match 'stdout read start failure') 'Capture failure was not recorded.'
+    Assert-True (@($result.Output) -contains 'chkdsk output line') 'Output was lost after stdout reader recovery.'
+    Assert-Equal $result.ExitCode 0 'Exit code was not recovered after capture failure.'
+    Assert-True $script:MockChkdskDisposed 'Process was not disposed after capture recovery.'
+}
+
+Invoke-Test 'CHKDSK process preserves started state when stderr capture fails' {
+    Reset-TestState
+    $script:MockChkdskStderrReadFailures = 1
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Err'; Text = 'chkdsk error line' },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True $result.Started 'A started process was misclassified after a capture failure.'
+    Assert-True ($result.CaptureError -match 'stderr read start failure') 'Stderr capture failure was not recorded.'
+    Assert-True (@($result.Output) -contains 'chkdsk error line') 'Stderr output was lost after reader recovery.'
+    Assert-Equal $result.ExitCode 0 'Exit code was not recovered after stderr capture failure.'
+}
+
+Invoke-Test 'CHKDSK process keeps ownership of a running child after a mid-run exception' {
+    Reset-TestState
+    $script:MockChkdskWaitFailures = 1
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = 'still working' },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True $result.Started 'An active process was reported as not started.'
+    Assert-True ($result.CaptureError -match 'wait failure') 'Mid-run exception was not recorded.'
+    Assert-True (@($result.Output) -contains 'still working') 'Output produced after recovery was lost.'
+    Assert-Equal $result.ExitCode 0 'Exit code was not recovered after the mid-run exception.'
+    Assert-True $script:MockChkdskDisposed 'Process was not disposed after recovery completed.'
+}
+
+Invoke-Test 'CHKDSK response is recorded only after successful transmission' {
+    Reset-TestState
+    $prompt = 'Would you like to schedule this volume for the next restart? (Y/N)'
+    $confirmation = 'This volume will be checked the next time the system restarts.'
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $prompt },
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $confirmation },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:' -ScheduleOnReboot
+    Assert-Equal $result.Response 'Yes' 'Authorized schedule consent was not recorded after transmission.'
+    Assert-Equal $script:MockChkdskProcessInstance.StandardInput.LastLine 'Y' 'The affirmative answer was not written to stdin.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $true
+    Assert-Equal $outcome.State 'Scheduled' 'A fully evidenced schedule was not confirmed.'
+
+    Reset-TestState
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $prompt },
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $confirmation },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $script:MockChkdskStdinWriteFails = $true
+    $result = & $script:ProductionChkdskProcess -Drive 'C:' -ScheduleOnReboot
+    Assert-Equal $result.Response '' 'An unconfirmed response was treated as transmitted.'
+    Assert-True $script:MockChkdskProcessInstance.StandardInput.Closed 'Broken stdin was not closed after a write failure.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $true
+    Assert-Equal $outcome.State 'Indeterminate' 'A schedule without transmitted consent was promoted.'
+
+    Reset-TestState
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $prompt },
+        @{ Kind = 'Line'; Stream = 'Out'; Text = $confirmation },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $script:MockChkdskStdinFlushFails = $true
+    $result = & $script:ProductionChkdskProcess -Drive 'C:' -ScheduleOnReboot
+    Assert-Equal $result.Response '' 'A response with a failed flush was treated as confirmed.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $true
+    Assert-Equal $outcome.State 'Indeterminate' 'A schedule with a doubtful transmission was promoted.'
+}
+
+Invoke-Test 'CHKDSK unknown prompt is answered conservatively and stays inconclusive' {
+    Reset-TestState
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = 'Fix file system errors? (Y/N)' },
+        @{ Kind = 'Exit'; Code = 0 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:' -ScheduleOnReboot
+    Assert-Equal $result.Response '' 'An unknown prompt produced a recorded consent.'
+    Assert-True $result.UnsupportedPrompt 'Unknown prompt was not flagged as unsupported.'
+    Assert-Equal $script:MockChkdskProcessInstance.StandardInput.LastLine 'N' 'Unknown prompt was not answered with the conservative option.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $outcome.State 'Indeterminate' 'An unsupported prompt was promoted to success.'
+}
+
+Invoke-Test 'CHKDSK process reports inconclusive result when exit code is unavailable' {
+    Reset-TestState
+    $script:MockChkdskExitCodeFails = $true
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Line'; Stream = 'Out'; Text = 'This volume will be checked the next time the system restarts.' },
+        @{ Kind = 'Exit'; Code = 3 }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:' -ScheduleOnReboot
+    Assert-True $result.Started 'Started state was lost after an exit-code failure.'
+    Assert-True ($null -eq $result.ExitCode) 'An unavailable exit code was invented.'
+    Assert-True (@($result.Output) -contains 'This volume will be checked the next time the system restarts.') 'Captured output was lost after exit-code failure.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $true
+    Assert-Equal $outcome.State 'Indeterminate' 'A missing exit code was promoted to a definitive result.'
+}
+
+Invoke-Test 'CHKDSK process captures output emitted after process exit' {
+    Reset-TestState
+    $script:MockChkdskEvents = @(
+        @{ Kind = 'Exit'; Code = 0 },
+        @{ Kind = 'Line'; Stream = 'Out'; Text = 'late async line' }
+    )
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True (@($result.Output) -contains 'late async line') 'A line emitted after exit was lost.'
+    Assert-Equal $result.ExitCode 0 'Exit code was not preserved.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $outcome.State 'Completed' 'Completed output was not classified correctly.'
+}
+
+Invoke-Test 'CHKDSK process integration captures a benign real process' {
+    Reset-TestState
+    $script:MockChkdskUseRealProcess = $true
+    $result = & $script:ProductionChkdskProcess -Drive 'C:'
+    Assert-True $result.Started 'Benign process was not started.'
+    Assert-Equal $result.ExitCode 0 'Benign process exit code was not captured.'
+    Assert-True ((@($result.Output) -join ' ') -match 'exys-benign-out') 'Benign stdout was not captured.'
+    Assert-True ((@($result.Output) -join ' ') -match 'exys-benign-err') 'Benign stderr was not captured.'
+    $outcome = Get-ExysChkdskOutcome -ProcessResult $result -DirtyBefore $false -DirtyAfter $false
+    Assert-Equal $outcome.State 'Completed' 'Benign process completion was not classified.'
 }
 
 $failures = $script:TestFailures

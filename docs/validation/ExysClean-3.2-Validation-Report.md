@@ -182,8 +182,55 @@ A suite executa as funcoes reais de producao contra diretorios temporarios isola
 - Processo real do `chkdsk.exe`, `powercfg -duplicatescheme`, `Clear-RecycleBin` real, DISM/SFC, reset de rede e transicoes reais de servicos: nao executados no host por politica de protecao do ambiente.
 - Estas pendencias nao sao defeitos de codigo; sao ausencia de evidencia de integracao real.
 
+## L. Rodada de correcao do ciclo de vida do processo CHKDSK (Devin, 2026-12-29)
+
+Escopo: exclusivamente `Invoke-ExysChkdskProcess`, `Get-ExysChkdskOutcome` e testes diretamente relacionados. Commit de referencia: `92ce701`. `ExysClean.bat` nao foi alterado (integracao permaneceu correta).
+
+### L.1. Problemas diagnosticados
+
+- **A — Drenagem assincrona incompleta:** o caminho de recuperacao verificava `HasExited` e drenava a fila sem o `WaitForExit()` sem timeout que, no .NET Framework, tambem aguarda a conclusao dos manipuladores `OutputDataReceived`/`ErrorDataReceived`. Linhas finais podiam ser perdidas antes da classificacao.
+- **B — Processo ativo abandonado:** uma excecao com o CHKDSK ainda em execucao retornava `Started=$false` e o `finally` descartava o processo silenciosamente, apagando a distincao entre iniciado, encerrado e concluido.
+- **C — Resposta registrada antes da transmissao:** `$response`/`$unsupportedPrompt` eram gravados antes de `WriteLine()`+`Flush()`; uma falha de escrita podia ser tratada como consentimento.
+- **D — Estrutura de retorno insuficiente:** nao havia distincao entre erro de inicializacao e erro de captura.
+- **E — Defeito latente descoberto durante a correcao:** handlers de evento .NET (`add_OutputDataReceived`) combinados com `RedirectStandardInput` sob Windows PowerShell 5.1 nao interativo faziam o `powershell.exe` terminar abruptamente (exit code 5, sem excecao capturavel) ao processar eventos assincronos. Isso afetaria o fluxo real do CHKDSK, nao apenas os testes.
+
+### L.2. Correcao aplicada
+
+`Invoke-ExysChkdskProcess` foi reescrito para eliminar os manipuladores de evento do PowerShell:
+
+- Leitura de stdout e stderr por `StreamReader.ReadLineAsync()` (Tasks .NET puras, threadpool real, sem evento do engine). Cada leitura concluida e processada no laco principal; uma nova leitura e emitida a cada linha ate EOF.
+- O laco principal drena as duas streams, processa as linhas (saida, prompt, resposta) e aguarda com `WaitForExit(100)` enquanto o processo roda; quando `HasExited`, aguarda a conclusao das Tasks pendentes com intervalo de 50 ms. O encerramento do processo e a conclusao da captura assincrona sao distinguidos: a captura so e considerada final quando ambas as streams chegam a EOF.
+- `Started` representa o retorno de `Process.Start()`: excecao posterior nunca o converte em falha de inicializacao.
+- Na recuperacao (excecao inesperada), o stdin e fechado de forma controlada para nao deixar o processo aguardando prompt, o laco continua drenando ate EOF e encerramento — sem `Kill()`, sem timeout arbitrario, sem abandono: se o processo ainda estiver ativo ao final, `CaptureError` registra "process still running at return" e a classificacao fica inconclusiva.
+- `ExitCode` so e lido quando `HasExited`; indisponivel resulta em `$null` e classificacao conservadora.
+- `Response`/`UnsupportedPrompt` so sao gravados apos `WriteLine()`+`Flush()` bem-sucedidos; falha de transmissao marca `stdinFailed`, fecha stdin e preserva a falha em `CaptureError`.
+- `Get-ExysChkdskOutcome`: `CaptureError` nao vazio agora resulta em `Indeterminate` (captura incompleta nunca e promovida a sucesso); chaves ausentes sao toleradas via `Contains`.
+
+`ExysClean.bat`: sem alteracao — os codigos de saida consumidos permanecem identicos.
+
+### L.3. Testes de regressao adicionados
+
+A suite passou a exercitar a funcao de producao real (`Invoke-ExysChkdskProcess`) por uma fabrica injetavel `New-ExysChkdskProcess`, com mock de processo em classe PS que implementa `ReadLineAsync()`/`WaitForExit()`/`StandardInput`/`ExitCode`. Os 9 novos cenarios cobrem: falha de start, falha de captura stdout/stderr com recuperacao, excecao com processo ativo (propriedade mantida ate o fim, sem kill), confirmacao de resposta somente apos transmissao (WriteLine e Flush), prompt desconhecido conservador, ExitCode indisponivel, saida entregue apos `HasExited` e processo benigno real (`cmd.exe`, sem CHKDSK e sem volumes).
+
+### L.4. Resultados reproduzidos nesta rodada
+
+Comando: `powershell.exe -NoLogo -NoProfile -File ./tests/Test-ExysClean.ps1`
+
+- Execucao 1: 67 PASS, 0 FAIL, exit code 0.
+- Execucao 2: 67 PASS, 0 FAIL, exit code 0.
+- Analise sintatica `PSParser::Tokenize`: 0 erros em `ExysClean.Settings.ps1` e 0 em `tests/Test-ExysClean.ps1`.
+- `git diff --check`: limpo; workspace com apenas os dois arquivos de codigo/teste modificados.
+- Integracao com processo real benigno (`cmd.exe` com stdout/stderr redirecionados e stdin): captura completa, exit code 0, sem término abrupto do host — evidencia de que a causa raiz do exit code 5 foi eliminada.
+- Nenhum processo de teste orfao, diretorio temporario da suite removido, mocks reiniciados por cenario.
+
+### L.5. Diferenciacao de evidencia
+
+- Testes com mocks: todo o ciclo de vida e as fronteiras de excecao de `Invoke-ExysChkdskProcess`.
+- Teste de integracao real: processo benigno `cmd.exe` (somente leitura de pipes e stdin).
+- `chkdsk.exe` real e matriz de VMs Windows 10/11: **nao executados** — permanecem pendentes; nenhum resultado real de CHKDSK e declarado validado.
+
 ## J. Decisao de release
 
 **Nao aprovado para release — classificado como ESTABILIZADO, VALIDACAO PENDENTE.**
 
-A auditoria da rodada K confirmou a suite automatizada (58 PASS, 0 FAIL, exit code 0, Windows PowerShell 5.1), corrigiu um unico defeito de classificacao no tratamento de erro do processo CHKDSK e nao encontrou outros defeitos confirmados. O codigo esta estavel no ambiente efetivamente testado, mas a aprovacao para release continua bloqueada ate a validacao real em VMs Windows 10 e Windows 11, conforme a matriz da secao 12 da missao.
+A auditoria da rodada K confirmou a suite automatizada (58 PASS, 0 FAIL, exit code 0, Windows PowerShell 5.1), corrigiu um unico defeito de classificacao no tratamento de erro do processo CHKDSK e nao encontrou outros defeitos confirmados. A rodada L corrigiu o ciclo de vida do processo CHKDSK (captura assincrona via `ReadLineAsync`, preservacao de `Started`, confirmacao de resposta apos transmissao e classificacao conservadora de captura incompleta), eliminou um defeito latente de termino abrupto do host PowerShell 5.1 e elevou a suite para 67 PASS, 0 FAIL em duas execucoes. O codigo esta estavel no ambiente efetivamente testado, mas a aprovacao para release continua bloqueada ate a validacao real em VMs Windows 10 e Windows 11, conforme a matriz da secao 12 da missao.

@@ -7,7 +7,7 @@ set "CP_ORIGINAL="
 rem Captura o ultimo campo do CHCP para restaurar a pagina original ao sair.
 for /f "tokens=*" %%a in ('chcp') do for %%b in (%%a) do set "CP_ORIGINAL=%%b"
 if defined CP_ORIGINAL chcp 65001 >nul
-title ExysClean 3.2 - Manutenção do Windows
+title ExysClean 3.2.0-rc.1 - Manutenção do Windows
 
 fltmc >nul 2>&1
 if errorlevel 1 goto sem_admin

@@ -1,6 +1,7 @@
 # ExysClean ☘️
 
-![Versão 3.2](https://img.shields.io/badge/version-3.2-green)
+![Versão 3.2.0-rc.1](https://img.shields.io/badge/version-3.2.0--rc.1-yellow)
+![Release Candidate](https://img.shields.io/badge/status-release%20candidate-orange)
 ![Batch e PowerShell 5.1](https://img.shields.io/badge/language-Batch%20%7C%20PowerShell-blue)
 ![Windows 10 e 11](https://img.shields.io/badge/Windows-10%20%7C%2011-blue)
 ![Sem dependências externas](https://img.shields.io/badge/dependencies-none-brightgreen)
@@ -8,6 +9,20 @@
 O **ExysClean** reúne tarefas de limpeza e manutenção do Windows usando ferramentas nativas. As operações são apresentadas individualmente, com confirmação antes de alterações importantes.
 
 > ⚠️ Algumas opções removem arquivos, alteram configurações ou redefinem a rede. Salve seu trabalho e use uma VM descartável com snapshot para validar manutenção do sistema.
+
+> 🧪 **Versão 3.2.0-rc.1 — Release Candidate.** Esta versão está em avaliação e homologação. A compatibilidade pretendida é Windows 10 e Windows 11, mas a validação completa nesses sistemas ainda está pendente. Não é uma versão estável definitiva.
+
+## — Download e instalação ⬇️
+
+1. Baixe `ExysClean-3.2.0-rc.1.zip` na [página de releases](https://github.com/ExityyStw/ExysClean/releases).
+2. Extraia **todos** os arquivos para uma única pasta.
+3. Mantenha `ExysClean.bat` e `ExysClean.Settings.ps1` sempre juntos na mesma pasta — o Batch depende do helper PowerShell.
+4. Execute `ExysClean.bat` como administrador.
+5. Leia as confirmações antes de realizar qualquer operação de manutenção.
+
+O pacote não exige clonagem do repositório nem dependências externas. Verifique o arquivo `SHA256SUMS.txt` publicado junto ao ZIP para conferir a integridade do download.
+
+O relatório de validação detalhado está em [docs/validation/ExysClean-3.2-Validation-Report.md](docs/validation/ExysClean-3.2-Validation-Report.md).
 
 ## — Funcionalidades ⚙️
 
